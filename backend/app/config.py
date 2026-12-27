@@ -1,0 +1,56 @@
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+REPOSITORY_DIR = BACKEND_DIR.parent
+
+
+def _load_local_env() -> None:
+    env_path = BACKEND_DIR / ".env"
+    if not env_path.is_file():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
+
+
+_load_local_env()
+
+
+def _path_setting(name: str, default: str) -> Path:
+    path = Path(os.getenv(name, default)).expanduser()
+    return path if path.is_absolute() else REPOSITORY_DIR / path
+
+
+@dataclass(frozen=True)
+class Settings:
+    mock_mode: bool
+    gemini_review_enabled: bool
+    gemini_api_key: str
+    gemini_model: str
+    database_path: Path
+    upload_dir: Path
+    max_upload_bytes: int
+    max_pdf_pages: int
+    max_image_pixels: int
+
+    @classmethod
+    def from_env(cls) -> Settings:
+        return cls(
+            mock_mode=os.getenv("MOCK_MODE", "true").strip().lower() in {"1", "true", "yes", "on"},
+            gemini_review_enabled=os.getenv("ENABLE_GEMINI_REVIEW", "true").strip().lower() in {"1", "true", "yes", "on"},
+            gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
+            gemini_model=os.getenv("GEMINI_MODEL", "gemini-flash-latest").strip(),
+            database_path=_path_setting("DATABASE_PATH", "backend/data/onboarding.sqlite3"),
+            upload_dir=_path_setting("UPLOAD_DIR", "backend/uploads"),
+            max_upload_bytes=max(1, int(os.getenv("MAX_UPLOAD_BYTES", str(10 * 1024 * 1024)))),
+            max_pdf_pages=max(1, int(os.getenv("MAX_PDF_PAGES", "100"))),
+            max_image_pixels=max(1, int(os.getenv("MAX_IMAGE_PIXELS", "20000000"))),
+        )

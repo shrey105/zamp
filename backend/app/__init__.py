@@ -1,0 +1,1 @@
+"""Vendor onboarding verification API."""

@@ -1,0 +1,464 @@
+from __future__ import annotations
+
+import re
+from collections import Counter
+from collections.abc import Iterable
+from difflib import SequenceMatcher
+from typing import Any
+
+
+DOC_TYPES = (
+    {"id": "coi", "name": "Certificate of Incorporation", "multiple": False, "required": True},
+    {"id": "company_pan", "name": "Company PAN", "multiple": False, "required": True},
+    {"id": "gst_cert", "name": "GST Registration Certificate", "multiple": True, "required": True},
+    {"id": "udyam_cert", "name": "Udyam Certificate", "multiple": False, "required": False, "conditional": "msme_pair"},
+    {"id": "msmed_declaration", "name": "MSMED Declaration", "multiple": False, "required": False, "conditional": "msme_pair"},
+    {"id": "cbre_vendor_form", "name": "CBRE Vendor Form", "multiple": False, "required": True},
+    {"id": "signed_agreement", "name": "Signed Agreement", "multiple": False, "required": True},
+    {"id": "cancelled_cheque", "name": "Cancelled Cheque", "multiple": False, "required": True},
+    {"id": "bank_certificate", "name": "Bank Certificate", "multiple": False, "required": True},
+)
+SUPPORTED_DOCUMENT_TYPES = frozenset(document["id"] for document in DOC_TYPES)
+ALWAYS_REQUIRED_SLOTS = frozenset(
+    {"coi", "company_pan", "gst_cert", "cbre_vendor_form", "signed_agreement", "cancelled_cheque", "bank_certificate"}
+)
+
+_PAN_RE = re.compile(r"^[A-Z]{5}[0-9]{4}[A-Z]$")
+_GSTIN_RE = re.compile(r"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][A-Z0-9]Z[A-Z0-9]$")
+_CIN_RE = re.compile(r"^[LU][0-9]{5}[A-Z]{2}[0-9]{4}[A-Z]{3}[0-9]{6}$")
+_UDYAM_RE = re.compile(r"^UDYAM-[A-Z]{2}-[0-9]{2}-[0-9]{7}$")
+_IFSC_RE = re.compile(r"^[A-Z]{4}0[A-Z0-9]{6}$")
+_ACCOUNT_RE = re.compile(r"^[0-9]{6,18}$")
+_BASE36 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+GST_STATE_CODES = {
+    "01": "Jammu and Kashmir",
+    "02": "Himachal Pradesh",
+    "03": "Punjab",
+    "04": "Chandigarh",
+    "05": "Uttarakhand",
+    "06": "Haryana",
+    "07": "Delhi",
+    "08": "Rajasthan",
+    "09": "Uttar Pradesh",
+    "10": "Bihar",
+    "11": "Sikkim",
+    "12": "Arunachal Pradesh",
+    "13": "Nagaland",
+    "14": "Manipur",
+    "15": "Mizoram",
+    "16": "Tripura",
+    "17": "Meghalaya",
+    "18": "Assam",
+    "19": "West Bengal",
+    "20": "Jharkhand",
+    "21": "Odisha",
+    "22": "Chhattisgarh",
+    "23": "Madhya Pradesh",
+    "24": "Gujarat",
+    "25": "Daman and Diu",
+    "26": "Dadra and Nagar Haveli and Daman and Diu",
+    "27": "Maharashtra",
+    "28": "Andhra Pradesh (old)",
+    "29": "Karnataka",
+    "30": "Goa",
+    "31": "Lakshadweep",
+    "32": "Kerala",
+    "33": "Tamil Nadu",
+    "34": "Puducherry",
+    "35": "Andaman and Nicobar Islands",
+    "36": "Telangana",
+    "37": "Andhra Pradesh",
+    "38": "Ladakh",
+    "97": "Other Territory",
+}
+
+
+def normalize_identifier(value: Any) -> str:
+    return re.sub(r"[^A-Z0-9]", "", str(value or "").upper())
+
+
+def normalize_name(value: Any) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", str(value or "").casefold()))
+
+
+def is_valid_pan(pan: str) -> bool:
+    return bool(_PAN_RE.fullmatch(pan.strip().upper()))
+
+
+def gstin_check_digit(body: str) -> str:
+    candidate = body.strip().upper()
+    if len(candidate) != 14 or any(char not in _BASE36 for char in candidate):
+        raise ValueError("GSTIN body must contain 14 base-36 characters")
+    factor, total = 2, 0
+    for char in reversed(candidate):
+        product = _BASE36.index(char) * factor
+        total += product // 36 + product % 36
+        factor = 1 if factor == 2 else 2
+    return _BASE36[(36 - total % 36) % 36]
+
+
+def build_gstin(state_code: str, pan: str, entity_code: str = "1") -> str:
+    body = f"{state_code}{pan.upper()}{entity_code}Z"
+    return body + gstin_check_digit(body)
+
+
+def is_valid_gstin(gstin: str) -> bool:
+    candidate = gstin.strip().upper()
+    return bool(_GSTIN_RE.fullmatch(candidate)) and candidate[-1] == gstin_check_digit(candidate[:14])
+
+
+def is_valid_cin(cin: str) -> bool:
+    return bool(_CIN_RE.fullmatch(cin.strip().upper()))
+
+
+def is_valid_udyam(udyam: str) -> bool:
+    return bool(_UDYAM_RE.fullmatch(udyam.strip().upper()))
+
+
+def is_valid_ifsc(ifsc: str) -> bool:
+    return bool(_IFSC_RE.fullmatch(ifsc.strip().upper()))
+
+
+def is_valid_account_number(account_number: str) -> bool:
+    return bool(_ACCOUNT_RE.fullmatch(account_number.strip()))
+
+
+def identifiers_match(left: str, right: str) -> bool:
+    normalized = normalize_identifier(left)
+    return bool(normalized) and normalized == normalize_identifier(right)
+
+
+def duplicate_values(values: Iterable[str]) -> set[str]:
+    return {value for value, count in Counter(values).items() if value and count > 1}
+
+
+def _first_value(metadata: dict[str, Any], *keys: str) -> str:
+    for key in keys:
+        value = metadata.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def _metadata_gstins(metadata: dict[str, Any]) -> list[str]:
+    values: list[str] = []
+    for key in ("gstins", "gstin"):
+        value = metadata.get(key)
+        if isinstance(value, str) and value.strip():
+            values.append(value.strip().upper())
+        elif isinstance(value, list):
+            values.extend(str(item).strip().upper() for item in value if str(item).strip())
+    return list(dict.fromkeys(values))
+
+
+def _fields(document: dict[str, Any]) -> dict[str, Any]:
+    stage2 = document.get("stage2") or {}
+    fields = stage2.get("extracted_fields") or {}
+    return fields if isinstance(fields, dict) else {}
+
+
+def _extracted_value(documents: list[dict[str, Any]], slots: set[str], *keys: str) -> str:
+    for document in documents:
+        if document["slot"] not in slots:
+            continue
+        value = _first_value(_fields(document), *keys)
+        if value:
+            return value
+    return ""
+
+
+def _signal(document: dict[str, Any], name: str) -> bool | None:
+    stage2 = document.get("stage2") or {}
+    signals = stage2.get("signals") or {}
+    value = signals.get(name, stage2.get(name))
+    return value if isinstance(value, bool) else None
+
+
+def evaluate_rule_matrix(
+    metadata: dict[str, Any],
+    documents: list[dict[str, Any]],
+    other_submissions: list[dict[str, Any]],
+    aop_aliases: dict[str, Any],
+    other_document_hashes: Iterable[str] = (),
+) -> list[dict[str, Any]]:
+    checks: list[dict[str, Any]] = []
+    effective_metadata = dict(metadata)
+    if not _first_value(effective_metadata, "legal_name", "company_name", "company_legal_name", "vendor_name"):
+        effective_metadata["legal_name"] = _extracted_value(
+            documents, {"coi", "company_pan", "gst_cert", "cbre_vendor_form"}, "legal_name", "company_name"
+        )
+    if not _first_value(effective_metadata, "pan", "company_pan"):
+        effective_metadata["pan"] = _extracted_value(documents, {"company_pan"}, "pan")
+    if not _metadata_gstins(effective_metadata):
+        extracted_gstins = [
+            _first_value(_fields(document), "gstin", "gstin_number")
+            for document in documents
+            if document["slot"] == "gst_cert"
+        ]
+        effective_metadata["gstins"] = [value.upper() for value in extracted_gstins if value]
+    if not _first_value(effective_metadata, "cin", "cin_number"):
+        effective_metadata["cin"] = _extracted_value(documents, {"coi"}, "cin")
+    if not _first_value(effective_metadata, "udyam_number", "udyam_no"):
+        effective_metadata["udyam_number"] = _extracted_value(documents, {"udyam_cert"}, "udyam_number")
+    if not _first_value(effective_metadata, "ifsc", "ifsc_code"):
+        effective_metadata["ifsc"] = _extracted_value(documents, {"bank_certificate", "cancelled_cheque"}, "ifsc", "ifsc_code")
+    if not _first_value(effective_metadata, "account_number", "bank_account_number", "bank_account_no"):
+        effective_metadata["account_number"] = _extracted_value(
+            documents, {"bank_certificate", "cancelled_cheque"}, "account_number", "bank_account_number"
+        )
+    if not _first_value(effective_metadata, "bank_holder", "bank_account_holder", "account_holder_name", "account_holder"):
+        effective_metadata["bank_holder"] = _extracted_value(
+            documents, {"bank_certificate", "cancelled_cheque"}, "bank_holder", "account_holder"
+        )
+
+    def add(code: str, result: str, severity: str, message: str, **evidence: Any) -> None:
+        checks.append(
+            {
+                "code": code,
+                "status": result,
+                "severity": severity,
+                "message": message,
+                "evidence": evidence,
+            }
+        )
+
+    doc_slots = {document["slot"] for document in documents}
+    msme_value = effective_metadata.get("is_msme")
+    if msme_value is None:
+        status = str(effective_metadata.get("msme_status", "")).casefold()
+        msme_value = status in {"msme", "micro", "small", "medium", "true", "yes"}
+        if _first_value(effective_metadata, "udyam_number", "udyam_no") or "udyam_cert" in doc_slots:
+            msme_value = True
+
+    msme_docs_required = bool(msme_value) or bool({"udyam_cert", "msmed_declaration"} & doc_slots)
+    required_slots = set(ALWAYS_REQUIRED_SLOTS)
+    if msme_docs_required:
+        required_slots.update({"udyam_cert", "msmed_declaration"})
+    missing = sorted(slot for slot in required_slots if slot not in doc_slots)
+    add(
+        "required_documents",
+        "fail" if missing else "pass",
+        "error",
+        "Required documents are missing" if missing else "All required documents are present",
+        missing_slots=missing,
+        conditional_msme_rule="both_msme_documents" if msme_docs_required else "optional_pair",
+    )
+
+    legal_name = _first_value(effective_metadata, "legal_name", "company_name", "company_legal_name", "vendor_name")
+    pan = _first_value(effective_metadata, "pan", "company_pan").upper()
+    gstins = _metadata_gstins(effective_metadata)
+    state_declared = normalize_name(effective_metadata.get("state_declared", ""))
+    cin = _first_value(effective_metadata, "cin", "cin_number").upper()
+    udyam = _first_value(effective_metadata, "udyam_number", "udyam_no").upper()
+    ifsc = _first_value(effective_metadata, "ifsc", "ifsc_code").upper()
+    account = _first_value(effective_metadata, "account_number", "bank_account_number", "bank_account_no")
+    bank_holder = _first_value(effective_metadata, "bank_holder", "bank_account_holder", "account_holder_name", "account_holder")
+
+    add("legal_name_present", "pass" if legal_name else "fail", "error", "Legal name is required")
+    add("pan_format", "pass" if is_valid_pan(pan) else "fail", "error", "PAN format is valid" if is_valid_pan(pan) else "PAN format is invalid", pan=pan)
+    add("gstin_present", "pass" if gstins else "fail", "error", "At least one GSTIN is required")
+    for index, gstin in enumerate(gstins):
+        valid = is_valid_gstin(gstin)
+        add(
+            f"gstin_mod36_{index + 1}",
+            "pass" if valid else "fail",
+            "error",
+            "GSTIN checksum is valid" if valid else "GSTIN format or Mod-36 checksum is invalid",
+            gstin=gstin,
+        )
+        state_known = gstin[:2] in GST_STATE_CODES
+        add(
+            f"gstin_state_{index + 1}",
+            "pass" if state_known else "fail",
+            "error",
+            f"GST state code maps to {GST_STATE_CODES[gstin[:2]]}" if state_known else "GST state code is not recognized",
+            state_code=gstin[:2],
+        )
+        if state_declared and state_known:
+            mapped_state = normalize_name(GST_STATE_CODES[gstin[:2]])
+            state_aliases = {mapped_state}
+            if gstin[:2] == "28":
+                state_aliases.add(normalize_name("Andhra Pradesh"))
+            add(
+                f"gstin_declared_state_{index + 1}",
+                "pass" if state_declared in state_aliases else "fail",
+                "error",
+                "GSTIN state matches the declared state" if state_declared in state_aliases else "GSTIN state does not match the declared state",
+                declared_state=effective_metadata.get("state_declared"),
+                gstin_state=GST_STATE_CODES[gstin[:2]],
+            )
+        linked = valid and gstin[2:12] == pan
+        add(
+            f"gstin_pan_link_{index + 1}",
+            "pass" if linked else "fail",
+            "error",
+            "GSTIN PAN matches the company PAN" if linked else "GSTIN PAN does not exactly match the company PAN",
+            pan=pan,
+            gstin_pan=gstin[2:12],
+        )
+
+    entity_type = str(metadata.get("entity_type", "company")).casefold()
+    if cin:
+        add("cin_format", "pass" if is_valid_cin(cin) else "fail", "error", "CIN format is valid" if is_valid_cin(cin) else "CIN format is invalid", cin=cin)
+    elif entity_type in {"company", "private limited", "public limited", "limited"}:
+        add("cin_present", "review", "warning", "CIN was not supplied in metadata")
+    if msme_docs_required:
+        extracted_udyam = udyam
+        if not extracted_udyam:
+            for document in documents:
+                extracted_udyam = str(_fields(document).get("udyam_number", "")).strip().upper()
+                if extracted_udyam:
+                    break
+        valid_udyam = bool(extracted_udyam and is_valid_udyam(extracted_udyam))
+        add(
+            "udyam_format",
+            "pass" if valid_udyam else ("review" if not extracted_udyam else "fail"),
+            "error",
+            "Udyam number is valid" if valid_udyam else "Udyam number is missing or invalid",
+        )
+
+    add("ifsc_format", "pass" if is_valid_ifsc(ifsc) else "fail", "error", "IFSC format is valid" if is_valid_ifsc(ifsc) else "IFSC format is invalid", ifsc=ifsc)
+    add(
+        "account_number_format",
+        "pass" if is_valid_account_number(account) else "fail",
+        "error",
+        "Bank account number format is valid" if is_valid_account_number(account) else "Bank account number must contain 6-18 digits",
+    )
+
+    normalized_pan = normalize_identifier(pan)
+    normalized_account = normalize_identifier(account)
+    duplicate_pan = False
+    duplicate_account = False
+    for other in other_submissions:
+        other_metadata = other.get("metadata") or {}
+        if normalized_pan and normalized_pan == normalize_identifier(other_metadata.get("pan", "")):
+            duplicate_pan = True
+        other_account = _first_value(other_metadata, "account_number", "bank_account_number")
+        if normalized_account and normalized_account == normalize_identifier(other_account):
+            duplicate_account = True
+    add(
+        "cross_vendor_pan",
+        "fail" if duplicate_pan else "pass",
+        "error",
+        "PAN is already associated with another submission" if duplicate_pan else "No cross-vendor PAN duplicate found",
+    )
+    add(
+        "cross_vendor_account",
+        "fail" if duplicate_account else "pass",
+        "error",
+        "Bank account is already associated with another submission" if duplicate_account else "No cross-vendor account duplicate found",
+    )
+    local_hashes = [str(document.get("sha256", "")) for document in documents if document.get("sha256")]
+    duplicate_files = duplicate_values(local_hashes) | (set(local_hashes) & set(other_document_hashes))
+    add(
+        "duplicate_document_content",
+        "fail" if duplicate_files else "pass",
+        "error",
+        "Document content is duplicated across files or submissions" if duplicate_files else "No duplicate document content found",
+        duplicate_hashes=sorted(duplicate_files),
+    )
+
+    legal_aliases = {
+        normalize_name(value)
+        for value in (aop_aliases.get("legal_names") or [])
+        if isinstance(value, str) and normalize_name(value)
+    }
+    bank_aliases = {
+        normalize_name(value)
+        for value in (aop_aliases.get("bank_holders") or [])
+        if isinstance(value, str) and normalize_name(value)
+    }
+    identity_outcomes: list[str] = []
+    bank_identity_outcomes: list[str] = []
+    for document in documents:
+        fields = _fields(document)
+        candidate_name = _first_value(fields, "legal_name", "company_name", "vendor_name")
+        if candidate_name and legal_name:
+            expected, candidate = normalize_name(legal_name), normalize_name(candidate_name)
+            if candidate == expected or candidate in legal_aliases:
+                identity_outcomes.append("pass")
+            else:
+                ratio = SequenceMatcher(None, expected, candidate).ratio()
+                identity_outcomes.append("pass" if ratio >= 0.90 else "review" if ratio >= 0.75 else "fail")
+        candidate_holder = _first_value(fields, "bank_holder", "bank_account_holder", "account_holder")
+        if candidate_holder and bank_holder:
+            expected_holder, candidate_holder_norm = normalize_name(bank_holder), normalize_name(candidate_holder)
+            if candidate_holder_norm == expected_holder or candidate_holder_norm in bank_aliases:
+                bank_identity_outcomes.append("pass")
+            else:
+                ratio = SequenceMatcher(None, expected_holder, candidate_holder_norm).ratio()
+                bank_identity_outcomes.append("pass" if ratio >= 0.90 else "review" if ratio >= 0.75 else "fail")
+    identity_status = "fail" if "fail" in identity_outcomes else "review" if "review" in identity_outcomes or not identity_outcomes else "pass"
+    bank_identity_status = "fail" if "fail" in bank_identity_outcomes else "review" if "review" in bank_identity_outcomes or not bank_identity_outcomes else "pass"
+    add("identity_name_match", identity_status, "error" if identity_status == "fail" else "warning", "Document names match the legal name or approved AOP alias" if identity_status == "pass" else "Legal-name identity needs reviewer attention")
+    add("bank_holder_match", bank_identity_status, "error" if bank_identity_status == "fail" else "warning", "Bank holder matches the declared holder or approved AOP alias" if bank_identity_status == "pass" else "Bank-holder identity needs reviewer attention")
+
+    for document in documents:
+        slot = document["slot"]
+        classification = document.get("classification")
+        if classification == "unknown" or not classification:
+            add(f"classification_{document['id']}", "review", "warning", "Document classification is unavailable")
+        elif classification != slot:
+            add(f"classification_{document['id']}", "fail", "error", "Document classification does not match its upload slot", expected=slot, classified=classification)
+        fields = _fields(document)
+        if slot == "company_pan" and fields.get("pan") and normalize_identifier(fields["pan"]) != normalized_pan:
+            add(f"document_pan_match_{document['id']}", "fail", "error", "PAN on the document does not match submission metadata")
+        if slot == "coi" and fields.get("cin") and normalize_identifier(fields["cin"]) != normalize_identifier(cin):
+            add(f"document_cin_match_{document['id']}", "fail", "error", "CIN on the document does not match submission metadata")
+        if slot == "udyam_cert" and fields.get("udyam_number") and normalize_identifier(fields["udyam_number"]) != normalize_identifier(udyam):
+            add(f"document_udyam_match_{document['id']}", "fail", "error", "Udyam number on the document does not match submission metadata")
+        if slot == "gst_cert" and fields.get("gstin"):
+            extracted_gstin = str(fields["gstin"]).strip().upper()
+            if extracted_gstin not in gstins:
+                add(f"document_gstin_match_{document['id']}", "fail", "error", "GSTIN on the document is not an exact submitted GSTIN")
+        if slot in {"bank_certificate", "cancelled_cheque"}:
+            extracted_account = _first_value(fields, "account_number", "bank_account_number")
+            if extracted_account and normalize_identifier(extracted_account) != normalized_account:
+                add(f"document_account_match_{document['id']}", "fail", "error", "Bank account on the document does not match submission metadata")
+            extracted_ifsc = _first_value(fields, "ifsc", "ifsc_code").upper()
+            if extracted_ifsc and extracted_ifsc != ifsc:
+                add(f"document_ifsc_match_{document['id']}", "fail", "error", "IFSC on the document does not match submission metadata")
+
+    for slot, expected_signals in {
+        "signed_agreement": ("signature_present", "stamp_present"),
+        "cbre_vendor_form": ("signature_present", "stamp_present"),
+        "bank_certificate": ("signature_present", "stamp_present"),
+    }.items():
+        matching = [document for document in documents if document["slot"] == slot]
+        if not matching:
+            continue
+        for signal_name in expected_signals:
+            values = [_signal(document, signal_name) for document in matching]
+            code = f"{slot}_{signal_name}"
+            if any(value is True for value in values):
+                result, severity = "pass", "info"
+            elif any(value is False for value in values):
+                result, severity = "fail", "error"
+            else:
+                result, severity = "review", "warning"
+            add(code, result, severity, f"{signal_name.replace('_', ' ').title()} evidence for {slot}")
+
+    cheque = next((doc for doc in documents if doc["slot"] == "cancelled_cheque"), None)
+    if cheque:
+        cancelled = _signal(cheque, "cancelled_mark_present")
+        add(
+            "cancelled_cheque_mark",
+            "pass" if cancelled is True else "fail" if cancelled is False else "review",
+            "error" if cancelled is False else "warning",
+            "Cancelled-cheque mark is present" if cancelled is True else "Cancelled-cheque mark could not be confirmed",
+        )
+    return checks
+
+
+def route_decision(checks: list[dict[str, Any]], *, reviewer_hint: bool = False) -> str:
+    if any(
+        check["status"] == "fail" and check["severity"] == "error" and check["code"] != "required_documents"
+        for check in checks
+    ):
+        return "rejected"
+    if any(check["code"] == "required_documents" and check["status"] == "fail" for check in checks):
+        return "incomplete"
+    if reviewer_hint or any(check["status"] == "review" for check in checks):
+        return "needs_review"
+    return "approved"
