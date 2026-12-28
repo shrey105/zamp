@@ -68,6 +68,20 @@ class RevisionRequest(BaseModel):
 
 
 
+def _validate_received_upload(config, upload, slot=None):
+    """Report the exact rejected upload consistently across ingestion routes."""
+    try:
+        return inspect_and_sanitize(
+            upload.filename or "", read_upload_bytes(upload, config.max_upload_bytes),
+            max_bytes=config.max_upload_bytes, max_pdf_pages=config.max_pdf_pages,
+            max_image_pixels=config.max_image_pixels,
+        )
+    except UnsafeUpload as exc:
+        name = safe_original_filename(upload.filename or "upload")
+        location = f" ({slot})" if slot else ""
+        raise type(exc)(f"{name}{location}: {exc}") from exc
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     config = settings or Settings.from_env()
 
@@ -151,9 +165,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             for upload in uploads:
                 if not isinstance(upload, StarletteUploadFile):
                     raise HTTPException(422, "Expected uploaded files")
-                content = read_upload_bytes(upload, config.max_upload_bytes)
-                validated = inspect_and_sanitize(upload.filename or "", content, max_bytes=config.max_upload_bytes,
-                                                max_pdf_pages=config.max_pdf_pages, max_image_pixels=config.max_image_pixels)
+                validated = _validate_received_upload(config, upload)
                 files.append({"original_filename": safe_original_filename(upload.filename or "upload"),
                               "content": validated.content, "media_type": validated.media_type})
             return await classify_bulk(files, config, msme)
@@ -205,9 +217,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 for upload in uploads:
                     if not isinstance(upload,StarletteUploadFile):
                         raise HTTPException(422,f"{slot} must contain a file")
-                    content = read_upload_bytes(upload,config.max_upload_bytes)
-                    validated = inspect_and_sanitize(upload.filename or "",content,max_bytes=config.max_upload_bytes,
-                               max_pdf_pages=config.max_pdf_pages,max_image_pixels=config.max_image_pixels)
+                    validated = _validate_received_upload(config, upload, slot)
                     files.append({"slot":slot,"content":validated.content,"media_type":validated.media_type,
                                   "original_filename":upload.filename or "upload"})
             try:
@@ -283,14 +293,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     if not isinstance(upload, StarletteUploadFile):
                         raise HTTPException(status_code=422, detail=f"{slot} must contain uploaded files")
                     try:
-                        content = read_upload_bytes(upload, config.max_upload_bytes)
-                        safe_file = inspect_and_sanitize(
-                            upload.filename or "",
-                            content,
-                            max_bytes=config.max_upload_bytes,
-                            max_pdf_pages=config.max_pdf_pages,
-                            max_image_pixels=config.max_image_pixels,
-                        )
+                        safe_file = _validate_received_upload(config, upload, slot)
                         files.append(
                             {
                                 "slot": slot,
@@ -816,14 +819,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     if not isinstance(upload, StarletteUploadFile):
                         raise HTTPException(status_code=422, detail=f"{slot} must contain uploaded files")
                     try:
-                        content = read_upload_bytes(upload, config.max_upload_bytes)
-                        safe_file = inspect_and_sanitize(
-                            upload.filename or "",
-                            content,
-                            max_bytes=config.max_upload_bytes,
-                            max_pdf_pages=config.max_pdf_pages,
-                            max_image_pixels=config.max_image_pixels,
-                        )
+                        safe_file = _validate_received_upload(config, upload, slot)
                         uploads.setdefault(slot, []).append(
                             {
                                 "slot": slot,

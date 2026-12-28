@@ -293,6 +293,7 @@ function RunRoute() { const { id }=useParams(); return <RunView key={id}/>; }
 function SubmissionForm() {
   const { id } = useParams();
   const navigate = useNavigate();
+  const location = useLocation();
   const resubmitId = id;
   const [parentId,setParentId]=useState<string|undefined>();
   const [types, setTypes] = useState<DocumentType[]>(defaultDocumentTypes);
@@ -319,7 +320,7 @@ function SubmissionForm() {
   const savingRef=useRef(false);
   const [loading, setLoading] = useState(Boolean(resubmitId));
   const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState(() => typeof location.state?.verificationError === "string" ? location.state.verificationError : "");
   const [typeWarning, setTypeWarning] = useState(false);
   const [bulkFiles, setBulkFiles] = useState<File[]>([]);
   const [bulkSuggestions, setBulkSuggestions] = useState<BulkSuggestion[]>([]);
@@ -440,7 +441,7 @@ function SubmissionForm() {
     <PageHeading eyebrow={parentId ? "VENDOR CASE · REVISION" : "NEW VENDOR · DRAFT"} title={parentId ? "Update saved vendor documents" : "Start a verification run"} description="Your draft and uploaded files are saved to the backend. You can return later from Submissions." action={<Link className="button button-secondary" to="/history">Submission history</Link>} />
     {error && <ErrorNotice message={error} />}
     {typeWarning && <div className="notice notice-warn"><CircleHelp size={17} />{typesError}</div>}
-    <div role="status" className="notice notice-success">{saving?"Saving draft…":dirty?"Unsaved changes":savedAt?`Draft saved · ${dateLabel(savedAt)}`:"Draft created"} {parentId&&<Link className="quiet-link" to={`/submissions/${parentId}`}>Previous verification</Link>}</div>
+    <div role="status" className={dirty?"notice notice-warn":"notice notice-success"}>{saving?"Saving draft…":dirty?"Unsaved changes":savedAt?`Draft saved · ${dateLabel(savedAt)}`:"Draft created"} {parentId&&<Link className="quiet-link" to={`/submissions/${parentId}`}>Previous verification</Link>}</div>
     <form className="form-layout" onSubmit={(e) => void submit(e)}>
       <fieldset className="form-main draft-fieldset" disabled={saving||submitting}>
         <section className="panel form-panel"><div className="form-section-heading"><span className="section-icon"><Building2 size={17} /></span><div><h2>Vendor details</h2><p>Use the completed vendor form as the source of declared information.</p></div></div>
@@ -607,8 +608,8 @@ function RunView() {
     try {
       const next=await api.reopen(id,mode,revisionReason.trim());
       if(next.status==="draft" && mode==="rerun" && next.reused===false){
-        try {const result=await api.verifyDraft(next.id);navigate(`/submissions/${encodeURIComponent(result.id)}`);}
-        catch {navigate(`/submit/${encodeURIComponent(next.id)}`);}
+        try {const result=await api.verifyDraft(next.id);navigate(`/${result.status==="draft"?"submit":"submissions"}/${encodeURIComponent(result.id)}`);}
+        catch (err) {navigate(`/submit/${encodeURIComponent(next.id)}`,{state:{verificationError:(err as Error).message}});}
       }else navigate(`/${next.status==="draft"?"submit":"submissions"}/${encodeURIComponent(next.id)}`);
     }catch(err){setRevisionError((err as Error).message);}
     finally{setRevisionBusy(false);}

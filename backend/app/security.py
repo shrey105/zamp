@@ -9,7 +9,7 @@ from typing import BinaryIO, Protocol
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 from pypdf import PdfReader
-from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject
+from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject, StreamObject
 
 
 class UnsafeUpload(ValueError):
@@ -48,6 +48,81 @@ def read_upload_bytes(upload: UploadLike, max_bytes: int) -> bytes:
     return b"".join(chunks)
 
 
+def _c2pa_manifest_shape(data: bytes) -> bool:
+    """Recognize a bounded, uncompressed C2PA JUMBF container, not its authenticity."""
+    if len(data) < 38 or data[4:8] != b"jumb" or int.from_bytes(data[:4], "big") != len(data):
+        return False
+    # The manifest-store description contains the registered C2PA content UUID.
+    descriptor_size = int.from_bytes(data[8:12], "big")
+    if not 25 <= descriptor_size <= len(data) - 16 or data[12:16] != b"jumd":
+        return False
+    if data[16:32] != bytes.fromhex("6332706100110010800000aa00389b71"):
+        return False
+    offset = 8 + descriptor_size
+    manifests = 0
+    while offset < len(data):
+        if offset + 8 > len(data) or data[offset + 4:offset + 8] != b"jumb":
+            return False
+        size = int.from_bytes(data[offset:offset + 4], "big")
+        if size < 8 + 25 or offset + size > len(data):
+            return False
+        inner_descriptor = int.from_bytes(data[offset + 8:offset + 12], "big")
+        if (not 25 <= inner_descriptor < size - 8
+                or data[offset + 12:offset + 16] != b"jumd"
+                or data[offset + 16:offset + 32] != bytes.fromhex("63326d6100110010800000aa00389b71")):
+            return False
+        offset += size
+        manifests += 1
+    return offset == len(data) and manifests > 0
+
+
+def _credential_keys(root: DictionaryObject) -> dict[int, set[str]]:
+    """Permit only the exact catalog-level Content Credentials structure.
+
+    Never execute, extract or trust the manifest. All other PDF attachments and
+    active content remain forbidden. Preserve the original PDF (and its
+    provenance) rather than rewriting the document or breaking its signatures.
+    """
+    def resolve(value):
+        return value.get_object() if isinstance(value, IndirectObject) else value
+
+    associated = resolve(root.get("/AF"))
+    names = resolve(root.get("/Names"))
+    if not isinstance(associated, ArrayObject) or len(associated) != 1 or not isinstance(names, DictionaryObject):
+        return {}
+    embedded = resolve(names.get("/EmbeddedFiles"))
+    if not isinstance(embedded, DictionaryObject) or set(embedded) != {"/Names"}:
+        return {}
+    entries = resolve(embedded.get("/Names"))
+    if not isinstance(entries, ArrayObject) or len(entries) != 2 or entries[0] != "Content Credentials":
+        return {}
+    ref = associated[0]
+    if not isinstance(ref, IndirectObject) or not isinstance(entries[1], IndirectObject) or ref != entries[1]:
+        return {}
+    spec = resolve(ref)
+    if not isinstance(spec, DictionaryObject) or isinstance(spec, StreamObject):
+        return {}
+    expected = {
+        "/Type": "/Filespec", "/Subtype": "application/c2pa",
+        "/AFRelationship": "/C2PA_Manifest", "/F": "Content Credentials",
+        "/UF": "Content Credentials", "/Desc": "Content Credentials",
+    }
+    if set(spec) != set(expected) | {"/EF"} or any(spec.get(k) != v for k, v in expected.items()):
+        return {}
+    ef = resolve(spec.get("/EF"))
+    if not isinstance(ef, DictionaryObject) or set(ef) != {"/F"}:
+        return {}
+    stream = resolve(ef.get("/F"))
+    if (not isinstance(stream, StreamObject) or set(stream) - {"/Type", "/Subtype", "/Length"}
+            or stream.get("/Type") != "/EmbeddedFile" or stream.get("/Subtype") != "/application/c2pa"):
+        return {}
+    # No decompression or parsing of arbitrary manifest payloads.
+    if not _c2pa_manifest_shape(stream.get_data()):
+        return {}
+    return {id(root): {"/AF"}, id(names): {"/EmbeddedFiles"},
+            id(spec): {"/EF"}, id(stream): {"/EmbeddedFile"}}
+
+
 def _check_pdf(data: bytes, max_pages: int) -> None:
     if not data.startswith(b"%PDF-") or b"%%EOF" not in data[-2048:]:
         raise UnsafeUpload("File content is not a complete PDF")
@@ -74,6 +149,8 @@ def _check_pdf(data: bytes, max_pages: int) -> None:
             "/Sound",
             "/Movie",
         }
+        root = reader.trailer["/Root"]
+        allowed = _credential_keys(root)
         visited: set[tuple[int, int]] = set()
         inspected = 0
 
@@ -89,7 +166,12 @@ def _check_pdf(data: bytes, max_pages: int) -> None:
                 visited.add(reference)
                 return has_active_content(value.get_object(), depth + 1)
             if isinstance(value, DictionaryObject):
-                if any(key in value for key in forbidden_keys):
+                permitted = allowed.get(id(value), set())
+                if any(key in value and key not in permitted for key in forbidden_keys):
+                    return True
+                if value.get("/Type") == "/EmbeddedFile" and "/EmbeddedFile" not in permitted:
+                    return True
+                if value.get("/Subtype") in {"/FileAttachment", "/RichMedia", "/Sound", "/Movie"}:
                     return True
                 if value.get("/S") in {"/JavaScript", "/Launch", "/SubmitForm", "/ImportData"}:
                     return True
@@ -98,7 +180,7 @@ def _check_pdf(data: bytes, max_pages: int) -> None:
                 return any(has_active_content(item, depth + 1) for item in value)
             return False
 
-        if has_active_content(reader.trailer["/Root"]):
+        if has_active_content(root):
             raise UnsafeUpload("PDF contains active or embedded content")
     except UnsafeUpload:
         raise

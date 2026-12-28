@@ -10,6 +10,7 @@ from backend.app.main import create_app
 from backend.tests.auth_helpers import ReviewerClient, TEST_PASSWORD
 from backend.tests.test_api import make_settings, sample_pdf
 from backend.tests.test_vendor_declarations import FORM, fake_extract
+from backend.tests.test_security import credential_pdf
 from backend.app.validators import ALWAYS_REQUIRED_SLOTS
 
 FORM_BYTES = sample_pdf("Reusable vendor form lifecycle fixture")
@@ -232,3 +233,33 @@ def test_draft_conflicting_window_cannot_overwrite_newer_save(tmp_path):
         stale=client.put(f"/api/submissions/{sid}/draft",data={**data,"remove_slots_json":'["company_pan"]'})
         assert stale.status_code==409
         assert {d["slot"] for d in detail(client,sid)["documents"]}=={"company_pan","cbre_vendor_form"}
+
+
+def test_replacement_content_credentials_upload_and_rerun(tmp_path, monkeypatch):
+    config = make_settings(tmp_path)
+    monkeypatch.setattr("backend.app.lifecycle.classify_and_extract", fake_extract({**FORM, "pan": "BAD"}))
+    with ReviewerClient(create_app(config)) as client:
+        sid = saved(client)
+        assert run(client, sid)["status"] == "rejected"
+        rid = reopen(client, sid)["id"]
+        old = detail(client, rid)
+        metadata = {"metadata_json": json.dumps(META), "expected_updated_at": old["updated_at"]}
+        unsafe = client.put(f"/api/submissions/{rid}/draft", data=metadata, files={
+            "cbre_vendor_form": ("unsafe-form.pdf", credential_pdf(javascript=True), "application/pdf"),
+        })
+        assert unsafe.status_code == 400
+        assert "unsafe-form.pdf (cbre_vendor_form)" in unsafe.json()["detail"]
+        assert detail(client, rid)["documents"] == old["documents"]
+        content = credential_pdf()
+        correction = client.put(f"/api/submissions/{rid}/draft", data=metadata, files={
+            "cbre_vendor_form": ("corrected-form.pdf", content, "application/pdf"),
+        })
+        assert correction.status_code == 200, correction.text
+        monkeypatch.setattr("backend.app.lifecycle.classify_and_extract", fake_extract(FORM))
+        result = run(client, rid)
+        assert result["status"] == "approved"
+        rerun_id = reopen(client, rid, "rerun")["id"]
+        rerun = run(client, rerun_id)
+        assert rerun["status"] == "approved" and rerun["case_id"] == sid
+        form = next(d for d in rerun["documents"] if d["slot"] == "cbre_vendor_form")
+        assert client.get(form["preview_url"]).content == content
