@@ -9,7 +9,7 @@ import { Link, NavLink, Route, Routes, useLocation, useNavigate, useParams, useS
 import {
   ApiError, api, defaultDocumentTypes, humanize, statusTone, type AuditEntry,
   type AopProposal, type AopResponse, type CheckResult, type DocumentType, type ResubmitInfo, type ResubmitLink, type ResubmitResult,
-  type Submission, type SubmissionDiff, type SubmissionDocument, type SubmissionMetadata,
+  type Submission, type SubmissionDiff, type SubmissionDocument, type SubmissionMetadata, type BulkSuggestion,
 } from "./api";
 
 function getId(value: Submission): string {
@@ -159,8 +159,8 @@ function Overview() {
   useEffect(() => { void load(); }, [load]);
   const stats = useMemo(() => ({
     total: submissions.length,
-    active: submissions.filter((s) => /running|pending|process|review/i.test(String(s.status))).length,
-    passed: submissions.filter((s) => /approved|complete|pass|verified/i.test(String(s.status))).length,
+    active: submissions.filter((s) => ["processing", "pending_resubmit", "needs_review", "incomplete"].includes(String(s.status))).length,
+    passed: submissions.filter((s) => String(s.status) === "approved").length,
     attention: submissions.filter((s) => /fail|reject|manual|review/i.test(String(s.status))).length,
   }), [submissions]);
   return <>
@@ -256,6 +256,39 @@ function SubmissionForm() {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
   const [typeWarning, setTypeWarning] = useState(false);
+  const [bulkFiles, setBulkFiles] = useState<File[]>([]);
+  const [bulkSuggestions, setBulkSuggestions] = useState<BulkSuggestion[]>([]);
+  const [bulkMapping, setBulkMapping] = useState<Record<number, string>>({});
+  const [classifying, setClassifying] = useState(false);
+  const [bulkError, setBulkError] = useState("");
+  const [allowIncomplete, setAllowIncomplete] = useState(false);
+  const classify = async (selected: File[]) => {
+    setBulkError(""); setBulkFiles(selected); setBulkMapping({}); setBulkSuggestions([]);
+    if (!selected.length) return;
+    if (selected.length > 32) { setBulkError("Choose at most 32 documents per batch."); return; }
+    setClassifying(true);
+    try {
+      const form = new FormData();
+      selected.forEach(file => form.append("files", file));
+      const result = await api.classifyBulk(form, declaredMsme);
+      setBulkSuggestions(result.suggestions);
+      setBulkMapping(Object.fromEntries(result.suggestions.map(item => [item.index, item.assigned ? item.suggested_slot : ""])));
+    } catch (err) { setBulkError((err as Error).message); }
+    finally { setClassifying(false); }
+  };
+  const applyBulk = () => {
+    const mapped = { ...files };
+    for (let i = 0; i < bulkFiles.length; i++) {
+      const slot = bulkMapping[i];
+      if (slot === "skip") continue;
+      if (!slot) { setBulkError("Choose a slot or exclude every file before confirming."); return; }
+      if (slot !== "gst_cert" && mapped[slot]?.length) {
+        setBulkError(`Multiple files map to ${humanize(slot)}. Remove or exclude the conflicting file.`); return;
+      }
+      mapped[slot] = [...(mapped[slot] ?? []), bulkFiles[i]];
+    }
+    setFiles(mapped); setBulkFiles([]); setBulkSuggestions([]); setBulkMapping({}); setBulkError("");
+  };
   useEffect(() => {
     let alive = true;
     void api.documentTypes().then((result) => {
@@ -288,7 +321,8 @@ function SubmissionForm() {
   const submit = async (event: FormEvent) => {
     event.preventDefault(); setError("");
     const missing = types.filter((type) => isRequired(type) && !(files[type.id]?.length) && !hasDocument(existing, type));
-    if (missing.length) { setError(`Please attach required documents: ${missing.map((d) => d.name).join(", ")}.`); return; }
+    if (classifying || bulkFiles.length) { setError("Confirm or clear the bulk classification first."); return; }
+    if (missing.length && !allowIncomplete) { setError(`Please attach required documents: ${missing.map((d) => d.name).join(", ")}.`); return; }
     const data = new FormData();
     const metadata: SubmissionMetadata = {
       legal_name_declared: vendorName.trim(),
@@ -322,9 +356,18 @@ function SubmissionForm() {
           <div className="input-grid"><label className="field"><span>Legal name declared <i>*</i></span><input required value={vendorName} onChange={(e) => setVendorName(e.target.value)} placeholder="e.g. Acme Services Pvt Ltd" /></label><label className="field"><span>Contact email <i>*</i></span><input type="email" required value={email} onChange={(e) => setEmail(e.target.value)} placeholder="name@company.com" /></label><label className="field"><span>State declared <i>*</i></span><input required value={stateDeclared} onChange={(e) => setStateDeclared(e.target.value)} placeholder="e.g. Maharashtra" /></label><label className="field field-check"><input type="checkbox" checked={declaredMsme} onChange={(e) => setDeclaredMsme(e.target.checked)} /><span>Vendor declares MSME registration</span></label></div>
         </section>
         <section className="panel form-panel"><div className="form-section-heading"><span className="section-icon"><Upload size={17} /></span><div><h2>Documents</h2><p>PDF, JPG or PNG · You can upload multiple files where specified.</p></div><span className="form-count">{completeCount}/{requiredCount} required</span></div>
+          {!resubmitId && <div className="bulk-ingestion">
+            <div className="bulk-heading"><div><h3>Smart bulk upload</h3><p>Upload several documents at once. Review proposed slots before they are used.</p></div><label className="button button-secondary"><Upload size={15} />Choose files<input type="file" multiple accept=".pdf,.jpg,.jpeg,.png" className="bulk-file-input" disabled={classifying} onChange={e => { void classify(Array.from(e.target.files ?? [])); e.currentTarget.value = ""; }} /></label></div>
+            {classifying && <Loading label="Classifying uploaded documents…" />}
+            {bulkError && <div className="inline-error">{bulkError}</div>}
+            {bulkSuggestions.length > 0 && <div className="bulk-mappings">{bulkSuggestions.map(item => <div key={item.index} className="bulk-mapping"><div><b>{item.filename}</b><small>{humanize(item.source)} · {item.reason}</small></div><select aria-label={`Document slot for ${item.filename}`} value={bulkMapping[item.index] ?? ""} onChange={e => setBulkMapping(old => ({ ...old, [item.index]: e.target.value }))}><option value="">Choose document type</option>{types.map(type => <option key={type.id} value={type.id}>{type.name}</option>)}<option value="skip">Exclude this file</option></select></div>)}
+              <p className="muted-copy">Check suggested types carefully; uncertain or duplicate assignments need your input. Multi-document PDFs should be split manually.</p><button type="button" className="button button-primary" onClick={applyBulk}>Confirm mapping</button></div>}
+            {bulkFiles.length > 0 && !classifying && <button type="button" className="text-button" onClick={() => { setBulkFiles([]); setBulkSuggestions([]); setBulkMapping({}); setBulkError(""); }}>Clear batch</button>}
+          </div>}
           <div className="upload-list">{types.map((type) => <UploadRow key={type.id} type={type} required={isRequired(type)} files={files[type.id] ?? []} existing={existing.filter((doc) => hasDocument([doc], type))} onFiles={(next) => setFiles((old) => ({ ...old, [type.id]: next }))} />)}</div>
         </section>
-        <div className="form-submit-row"><span><Shield size={14} />Files are sent securely to the verification service.</span><button className="button button-primary" disabled={submitting}>{submitting ? <LoaderCircle className="spin" size={16} /> : <ArrowRight size={16} />}{submitting ? "Submitting…" : resubmitId ? "Resubmit documents" : "Submit for verification"}</button></div>
+        {completeCount < requiredCount && <label className="field field-check incomplete-option"><input type="checkbox" checked={allowIncomplete} onChange={e => setAllowIncomplete(e.target.checked)} /><span>Submit incomplete package and receive a request for missing documents</span></label>}
+        <div className="form-submit-row"><span><Shield size={14} />Files are sent securely to the verification service.</span><button className="button button-primary" disabled={submitting || classifying || bulkFiles.length > 0}>{submitting ? <LoaderCircle className="spin" size={16} /> : <ArrowRight size={16} />}{submitting ? "Submitting…" : resubmitId ? "Resubmit documents" : "Submit for verification"}</button></div>
       </div>
       <aside className="panel form-aside"><span className="aside-shield"><Shield size={20} /></span><h3>Before you submit</h3><p>Clear, current documents help the verification run finish faster. Company details should match across all submitted files.</p><div className="aside-rule" /><div className="aside-key"><span className="required-dot" /><span><b>Required document</b><small>Needed to start verification</small></span></div><div className="aside-key"><span className="optional-dot" /><span><b>Optional document</b><small>Include if it applies to your business</small></span></div><div className="secure-note"><Shield size={14} />Access-controlled verification</div></aside>
     </form>
@@ -411,7 +454,7 @@ function ResubmitPortal() {
         <span className="portal-success-icon"><CheckCircle2 size={24} /></span><div className="eyebrow">DOCUMENTS RECEIVED</div><h1>Thank you, {info?.legal_name ?? "vendor"}</h1><p>{result.message}</p>
         <div className="portal-result-grid"><div><b>{result.docs_inherited_count}</b><span>documents carried forward</span></div><div><b>{result.docs_reprocessed_count}</b><span>documents sent for review</span></div></div>
         <div className="notice notice-success"><CheckCircle2 size={17} />Submission #{result.child_submission_id} · {humanize(result.status)}</div>
-        <Link className="button button-primary portal-dashboard-link" to={`/submissions/${encodeURIComponent(result.child_submission_id)}`}>Open reviewer dashboard <ArrowUpRight size={15} /></Link>
+        <p>The onboarding team will contact you with the outcome or any remaining action.</p>
       </section> : !info ? <section className="panel portal-card"><span className="portal-error-icon"><ShieldAlert size={23} /></span><div className="eyebrow">{tokenProblem === "expired" ? "LINK EXPIRED" : tokenProblem === "used" ? "LINK ALREADY USED" : "REQUEST UNAVAILABLE"}</div><h1>{tokenProblem === "expired" ? "This resubmission link has expired" : tokenProblem === "used" ? "This resubmission link has already been used" : "This upload link is unavailable"}</h1><p>{tokenProblem === "expired" ? "The upload window has closed. Please contact your Zamp operations representative for a new link." : tokenProblem === "used" ? "This secure link has already submitted a resubmission. Contact your Zamp operations representative if you need to send another update." : "The link may be invalid or the submission is unavailable. Please contact your Zamp operations representative."}</p>{error && tokenProblem === null && <ErrorNotice message={error} />}</section> : <>
         <div className="eyebrow">SECURE RESUBMISSION · #{info.submission_id}</div><h1 className="portal-title">Update your documents</h1><p className="portal-intro">Hello {info.legal_name}. Upload only the documents requested below. Your existing submission details and other documents will be retained.</p>
         {info.expires_at && <div className="portal-expiry"><Clock3 size={15} />Link expires {dateLabel(info.expires_at)}</div>}
@@ -478,7 +521,7 @@ function RunView() {
   }, [id]);
   useEffect(() => { void load(); }, [load, refreshKey]);
   useEffect(() => {
-    const timer = window.setInterval(() => { void load(true); }, 12000);
+    const timer = window.setInterval(() => { void load(true); }, 1000);
     return () => window.clearInterval(timer);
   }, [load]);
   if (loading) return <Loading label="Loading verification run…" />;
@@ -493,7 +536,8 @@ function RunView() {
     const childId = typeof child === "string" ? child : child.id ?? child.submission_id;
     return childId ? [{ id: String(childId), status: typeof child === "string" ? undefined : child.status }] : [];
   });
-  const canGenerateLink = ["pending_resubmit", "incomplete"].includes(String(submission?.status ?? "").trim().toLowerCase());
+  const canManuallyGenerateLink = ["pending_resubmit", "incomplete"].includes(String(submission?.status ?? "").trim().toLowerCase()) && childIds.length === 0;
+  const canGenerateLink = !!resubmitLink || canManuallyGenerateLink;
   const portalUrl = resubmitLink ? new URL(resubmitLink.url, window.location.origin).toString() : "";
   const createLink = async () => {
     if (!linkReviewer.trim()) { setLinkError("Enter a reviewer name to create a link."); return; }
@@ -524,8 +568,20 @@ function RunView() {
     <div className="back-row"><Link to="/history" className="back-button"><ArrowLeft size={16} />Submission history</Link><button className="icon-button" title="Refresh run" onClick={refresh}>{refreshing ? <LoaderCircle className="spin" size={16} /> : <RefreshCw size={16} />}</button></div>
     {error && <ErrorNotice message={error} retry={refresh} />}
     {!submission ? <Empty title="Submission unavailable" body="The requested verification run could not be loaded." action={<Link to="/history" className="button button-secondary">Back to history</Link>} /> : <>
-      <div className="run-heading"><div><div className="eyebrow">LIVE VERIFICATION RUN</div><h1>{getName(submission)}</h1><p><span className="mono">#{getId(submission) || id}</span><span className="dot-separator">·</span>Started {dateLabel(String(submission.created_at ?? ""))}</p></div><div className="run-heading-actions"><Badge value={submission.status} /><button className="button button-secondary" onClick={() => setOverrideOpen(true)}><ArrowDownUp size={15} />Reviewer decision</button><Link className="button button-secondary" to={`/submit/${encodeURIComponent(id)}`}><RefreshCw size={15} />Resubmit internally</Link></div></div>
+      <div className="run-heading"><div><div className="eyebrow">LIVE VERIFICATION RUN</div><h1>{getName(submission)}</h1><p><span className="mono">#{getId(submission) || id}</span><span className="dot-separator">·</span>Started {dateLabel(String(submission.created_at ?? ""))}</p></div><div className="run-heading-actions"><Badge value={submission.status} /><button className="button button-secondary" onClick={() => setOverrideOpen(true)} disabled={submission.status === "processing" || (submission.run_events ?? []).some(event => event.status === "running")}><ArrowDownUp size={15} />Reviewer decision</button>{submission.status !== "processing" && <Link className="button button-secondary" to={`/submit/${encodeURIComponent(id)}`}><RefreshCw size={15} />Resubmit internally</Link>}</div></div>
       {aopDraftId && <div className="notice notice-success"><CheckCircle2 size={16} />Verified aliases were saved as a DRAFT AOP proposal. The active policy is unchanged until the proposal is merged. <Link to={`/aop#${encodeURIComponent(aopDraftId)}`}>Review proposal <ArrowRight size={13} /></Link></div>}
+      <section className="panel live-stages">
+        <div className="panel-heading"><div><h2>Execution timeline</h2><p>Committed backend events · refreshed every second</p></div><Badge value={submission.status} /></div>
+        {(submission.run_events ?? []).length ? <div className="stage-list">{submission.run_events!.map(event => <div className="stage-row" key={event.id}><span className={`check-status ${statusTone(event.status)}`}>{event.status === "running" ? <LoaderCircle size={16} className="spin" /> : event.status === "failed" ? <X size={16} /> : <Check size={16} />}</span><div><b>{humanize(event.stage)}</b><p>{event.message}</p><small>{dateLabel(event.started_at)}{event.duration_ms != null && ` · ${(event.duration_ms / 1000).toFixed(2)}s`}</small></div><Badge value={event.status} /></div>)}</div> : <p className="muted-copy">No live events recorded for this run.</p>}
+        {submission.status === "processing_failed" && <div className="notice notice-warn">Verification was interrupted or failed. Start a new run; no automatic approval was made.</div>}
+      </section>
+      {submission.exception_report && submission.exception_report.issues.length > 0 && <section className="panel exception-panel">
+        <div className="panel-heading"><div><h2>Exception resolution</h2><p>Advisory suggestions · deterministic checks remain authoritative</p></div><Badge value={submission.exception_report.source} /></div>
+        <div className="stage-list">{submission.exception_report.issues.map(issue => <div className="stage-row" key={issue.check_code}><Badge value={issue.status} /><div><b>{issue.message}</b><small>{humanize(issue.cause)}{issue.human_review ? " · Reviewer attention required" : ""}</small>{issue.ai_suggestion && <><p><strong>AI hypothesis:</strong> {issue.ai_suggestion.explanation}</p><p><strong>Suggested action:</strong> {issue.ai_suggestion.recommended_action}</p></>}</div></div>)}</div>
+      </section>}
+      <section className="panel communication-panel"><div className="panel-heading"><div><h2>Vendor communication</h2><p>Notifications, corrections, reminders and escalation history</p></div></div>
+        {(submission.vendor_messages ?? []).length ? <div className="stage-list">{submission.vendor_messages!.map(message => <details className="message-row" key={message.id}><summary><span><b>{message.subject}</b><small>{message.recipient || "No contact email"} · {dateLabel(message.created_at)}</small></span><Badge value={message.status} /></summary><pre>{message.body}</pre></details>)}</div> : <p className="muted-copy">No notification recorded yet.</p>}
+      </section>
       <section className="panel run-relations">
         <div className="panel-heading"><div><h2>Resubmission & lineage</h2><p>Scoped vendor uploads and submission family</p></div><span className="soft-icon"><RefreshCw size={16} /></span></div>
         <div className="run-relation-body">
@@ -534,7 +590,7 @@ function RunView() {
             {childIds.length > 0 && <div className="lineage-children"><span>Child submissions</span>{childIds.map((child) => <div className="lineage-link" key={child.id}><Link className="quiet-link" to={`/submissions/${encodeURIComponent(child.id)}`}>#{child.id} {child.status && <Badge value={child.status} />}<ArrowRight size={13} /></Link><button className="text-button" onClick={() => void loadDiff(child.id)}>Compare before / after</button></div>)}</div>}
             {parentId && !diff && <button className="text-button lineage-current-diff" onClick={() => void loadDiff(id)}>Compare this run with its parent</button>}
           </div>
-          {canGenerateLink && <div className="link-block"><b>Scoped vendor resubmission</b><p>Vendors can replace only flagged document slots. Other verified documents stay locked and are retained.</p><div className="scoped-link-controls"><input aria-label="Reviewer name for resubmission link" value={linkReviewer} onChange={(event) => setLinkReviewer(event.target.value)} /><button className="button button-secondary" onClick={() => void createLink()} disabled={linkLoading}>{linkLoading ? <LoaderCircle className="spin" size={15} /> : <Plus size={15} />}{linkLoading ? "Creating…" : "Generate Scoped Resubmission Link"}</button></div>
+          {canGenerateLink && <div className="link-block"><b>Scoped vendor resubmission</b><p>Vendors can replace only flagged document slots. Other verified documents stay locked and are retained.</p>{canManuallyGenerateLink && <div className="scoped-link-controls"><input aria-label="Reviewer name for resubmission link" value={linkReviewer} onChange={(event) => setLinkReviewer(event.target.value)} /><button className="button button-secondary" onClick={() => void createLink()} disabled={linkLoading}>{linkLoading ? <LoaderCircle className="spin" size={15} /> : <Plus size={15} />}{linkLoading ? "Creating…" : "Generate Scoped Resubmission Link"}</button></div>}
             {linkError && <p className="inline-error">{linkError}</p>}
             {resubmitLink && <div className="generated-link"><div className="copy-link-row"><input aria-label="Copyable scoped resubmission URL" readOnly value={portalUrl} onFocus={(event) => event.currentTarget.select()} /><button className="button button-secondary" onClick={() => void copyLink()}><Copy size={14} />{linkCopied ? "Copied" : "Copy URL"}</button></div><a className="direct-open-link" href={portalUrl} target="_blank" rel="noreferrer">Open vendor portal <ArrowUpRight size={13} /></a><small>Expires {dateLabel(resubmitLink.expires_at)}</small><div className="slot-scope"><b>Flagged slots</b>{resubmitLink.required_slots.length ? resubmitLink.required_slots.map((slot) => <span key={slot}><strong>{humanize(slot)}</strong>{(resubmitLink.slot_reasons[slot] ?? []).map((reason, index) => <small key={`${reason}-${index}`}>{reason}</small>)}</span>) : <small>No required slots were returned.</small>}</div></div>}
           </div>}
@@ -549,13 +605,13 @@ function RunView() {
           </div>
         </>}
       </section>}
-      <div className="run-progress"><div className="run-progress-top"><span><Activity size={16} />Verification checks</span><b>{checks.filter((check) => /pass|complete|success|verified|fail|reject/i.test(check.status)).length} <small>of {checks.length} completed</small></b></div><div className="progress-track"><span style={{ width: `${checks.length ? Math.round(checks.filter((c) => /pass|complete|success|verified|fail|reject/i.test(c.status)).length / checks.length * 100) : 0}%` }} /></div></div>
-      <div className="run-grid"><section className="panel check-panel"><div className="panel-heading"><div><h2>Verification check matrix</h2><p>Evidence-based checks for this vendor</p></div><span className="live-pill"><i />LIVE</span></div>
+      <div className="run-progress"><div className="run-progress-top"><span><Activity size={16} />Verification checks</span><b>{checks.length} <small>of {checks.length} completed</small></b></div><div className="progress-track"><span style={{ width: `${checks.length ? Math.round(checks.length / checks.length * 100) : 0}%` }} /></div></div>
+      <div className="run-grid"><section className="panel check-panel"><div className="panel-heading"><div><h2>Verification check matrix</h2><p>Evidence-based checks for this vendor</p></div><span className="count-pill">{checks.length} checks</span></div>
           {checks.length ? <div className="check-list">{checks.map((check, index) => <div className="check-row" key={check.id ?? `${check.name}-${index}`}><span className={`check-status ${statusTone(check.status)}`}>{/pass|approved|complete|success|verified/i.test(check.status) ? <Check size={15} /> : /fail|reject/i.test(check.status) ? <X size={15} /> : <Clock3 size={15} />}</span><div className="check-main"><b>{check.name ?? humanize(check.id)}</b><span>{check.message ?? check.details ?? "Check result available for review."}</span>{check.severity && <small className="check-severity">Severity: {humanize(check.severity)}</small>}{check.evidence && <details className="check-evidence"><summary>Evidence</summary><pre>{JSON.stringify(check.evidence, null, 2)}</pre></details>}</div>{check.confidence !== undefined && <span className="confidence">{Math.round(Number(check.confidence) <= 1 ? Number(check.confidence) * 100 : Number(check.confidence))}% <small>confidence</small></span>}<Badge value={check.status} /></div>)}</div> : <Empty title="Checks are starting" body="Check results will appear here as the run progresses." />}
         </section>
         <section className="panel documents-panel"><div className="panel-heading"><div><h2>Submitted documents</h2><p>Select a document to preview</p></div><span className="count-pill">{docs.length}</span></div>{docs.length ? <div className="run-doc-list">{docs.map((doc, index) => <button className={`run-doc ${selectedDoc?.id === doc.id ? "run-doc-active" : ""}`} key={doc.id ?? index} onClick={() => setSelectedDoc(doc)}><span className="run-doc-icon"><FileText size={16} /></span><span><b>{doc.filename ?? doc.name}</b><small>{doc.content_type ?? "Submitted document"}</small></span><ArrowRight size={14} /></button>)}</div> : <p className="muted-copy">No document metadata returned for this run.</p>}</section>
       </div>
-      <div className="run-lower"><section className="panel preview-panel"><div className="panel-heading"><div><h2>Document preview</h2><p>{selectedDoc ? selectedDoc.filename ?? selectedDoc.name : "Select a document above to inspect its evidence"}</p></div>{selectedDoc && <a className="quiet-link" href={api.documentFileUrl(selectedDoc.id)} target="_blank" rel="noreferrer">Open file <ArrowRight size={14} /></a>}</div><DocumentPreview doc={selectedDoc} /></section>
+      <div className="run-lower"><section className="panel preview-panel"><div className="panel-heading"><div><h2>Document preview</h2><p>{selectedDoc ? selectedDoc.filename ?? selectedDoc.name : "Select a document above to inspect its evidence"}</p></div>{selectedDoc && <a className="quiet-link" href={api.documentFileUrl(selectedDoc.id)} target="_blank" rel="noreferrer">Open file <ArrowRight size={14} /></a>}</div><DocumentPreview doc={selectedDoc} />{selectedDoc && selectedDoc.stage2 != null && <details className="extraction-detail"><summary>Extraction output and retry history</summary><pre>{JSON.stringify(selectedDoc.stage2, null, 2)}</pre></details>}</section>
         <section className="panel audit-panel"><div className="panel-heading"><div><h2>Audit trail</h2><p>Activity recorded for this submission</p></div><History size={17} className="heading-muted-icon" /></div>{audit.length ? <div className="audit-list">{audit.map((entry, index) => <div className="audit-entry" key={entry.id ?? index}><span className="audit-dot" /><div><b>{entry.action ?? "Submission event"}</b><p>{entry.details ?? entry.actor ?? "Verification pipeline activity"}</p><small>{entry.actor ? `${entry.actor} · ` : ""}{dateLabel(String(entry.timestamp ?? entry.created_at ?? ""))}</small></div></div>)}</div> : <p className="muted-copy">Audit events will appear as the submission progresses.</p>}</section></div>
       {overrideOpen && <OverrideDialog submissionId={id} onClose={() => setOverrideOpen(false)} onUpdated={(next) => { setSubmission(next); setOverrideOpen(false); if (typeof next.aop_proposal_id === "string") setAopDraftId(next.aop_proposal_id); }} />}
     </>}

@@ -119,6 +119,35 @@ CREATE TABLE IF NOT EXISTS resubmit_tokens (
     created_by TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS run_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    submission_id TEXT NOT NULL REFERENCES submissions(id),
+    stage TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('running','completed','failed')),
+    message TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    completed_at TEXT,
+    duration_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_run_events_submission ON run_events(submission_id,id);
+CREATE TABLE IF NOT EXISTS exception_reports (
+    submission_id TEXT PRIMARY KEY REFERENCES submissions(id),
+    report_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS vendor_messages (
+    id TEXT PRIMARY KEY,
+    submission_id TEXT NOT NULL REFERENCES submissions(id),
+    kind TEXT NOT NULL,
+    recipient TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    body TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    completed_at TEXT,
+    UNIQUE(submission_id,kind)
+);
+CREATE INDEX IF NOT EXISTS idx_vendor_messages_submission ON vendor_messages(submission_id,created_at);
 CREATE INDEX IF NOT EXISTS idx_resubmit_tokens_submission
     ON resubmit_tokens(submission_id, status);
 """

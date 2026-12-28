@@ -40,6 +40,14 @@ class Settings:
     max_upload_bytes: int
     max_pdf_pages: int
     max_image_pixels: int
+    public_app_url: str = "http://localhost:5173"
+    email_delivery: str = "outbox"
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_from: str = ""
+    operations_email: str = ""
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -53,4 +61,12 @@ class Settings:
             max_upload_bytes=max(1, int(os.getenv("MAX_UPLOAD_BYTES", str(10 * 1024 * 1024)))),
             max_pdf_pages=max(1, int(os.getenv("MAX_PDF_PAGES", "100"))),
             max_image_pixels=max(1, int(os.getenv("MAX_IMAGE_PIXELS", "20000000"))),
+            public_app_url=os.getenv("PUBLIC_APP_URL", "http://localhost:5173").strip(),
+            email_delivery=os.getenv("EMAIL_DELIVERY", "outbox").strip().lower(),
+            smtp_host=os.getenv("SMTP_HOST", "").strip(),
+            smtp_port=int(os.getenv("SMTP_PORT", "587")),
+            smtp_username=os.getenv("SMTP_USERNAME", ""),
+            smtp_password=os.getenv("SMTP_PASSWORD", ""),
+            smtp_from=os.getenv("SMTP_FROM", "").strip(),
+            operations_email=os.getenv("OPERATIONS_EMAIL", "").strip(),
         )

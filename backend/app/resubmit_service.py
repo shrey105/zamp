@@ -5,12 +5,16 @@ import json
 import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
 from .aop_service import active_aop_config, normalize_aop_config
 from .db import connect, transaction
 from .gemini import classify_and_extract, utc_now
+from .extraction_service import extract_with_retries
+from .security import safe_original_filename
+from .run_events import RunEvents
 from .pipeline import _other_submissions, append_audit_event, normalize_metadata
 from .validators import ALWAYS_REQUIRED_SLOTS, DOC_TYPES, evaluate_rule_matrix, route_decision
 
@@ -44,6 +48,11 @@ def _check_slot(check: dict[str, Any], documents: list[Any]) -> str | None:
     for candidate in DOC_TYPES:
         if code.startswith(candidate["id"] + "_") or code.startswith(candidate["id"]):
             return candidate["id"]
+    for prefix, slot in (("pan_format", "company_pan"), ("gstin_present", "gst_cert"),
+                         ("gstin_mod36", "gst_cert"), ("cin_format", "coi"),
+                         ("cin_present", "coi"), ("udyam_format", "udyam_cert")):
+        if code.startswith(prefix):
+            return slot
     if code.startswith("cancelled_cheque"):
         return "cancelled_cheque"
     if code.startswith("bank_letter"):
@@ -110,15 +119,19 @@ def derive_flagged_slots(database_path: Path, submission_id: str) -> tuple[list[
             flag(document["slot"], "Upload the correct document for this slot.")
 
     for check in checks:
+        code = str(check.get("check_code") or check.get("code") or "")
         if check.get("status") != "fail":
             continue
-        code = str(check.get("check_code") or check.get("code") or "")
         evidence = check.get("evidence") or {}
         if code == "required_documents":
             for slot in evidence.get("missing_slots", []):
                 if isinstance(slot, str):
                     label = next((item["name"] for item in DOC_TYPES if item["id"] == slot), slot)
                     flag(slot, f"Upload the missing required {label}.")
+            continue
+        if code in {"ifsc_format", "account_number_format", "bank_holder_match"}:
+            for bank_slot in ("bank_certificate", "cancelled_cheque"):
+                flag(bank_slot, str(check.get("message") or "Bank details require correction."))
             continue
         slot = _check_slot(check, documents)
         if slot:
@@ -133,8 +146,11 @@ def create_resubmit_link(
     submission_id: str,
     reviewer_name: str,
     expires_in_days: int = 7,
+    *, allow_correctable_rejected: bool = False, reuse_active: bool = False,
 ) -> dict[str, Any]:
     required_slots, slot_reasons = derive_flagged_slots(database_path, submission_id)
+    if not required_slots:
+        raise ValueError("No corrective document slots were identified")
     now = datetime.now(timezone.utc)
     token = secrets.token_urlsafe(24)
     created_at = now.isoformat()
@@ -145,8 +161,20 @@ def create_resubmit_link(
         ).fetchone()
         if not submission:
             raise KeyError(submission_id)
-        if submission["status"].casefold() not in {"pending_resubmit", "incomplete"}:
+        allowed_statuses = {"pending_resubmit", "incomplete"}
+        if allow_correctable_rejected:
+            allowed_statuses.add("rejected")
+        if connection.execute("SELECT 1 FROM submissions WHERE parent_submission_id=? AND status NOT IN ('processing_failed')", (submission_id,)).fetchone():
+            raise ValueError("A newer submission exists; review the latest child instead")
+        if submission["status"].casefold() not in allowed_statuses:
             raise ValueError("A scoped resubmission link requires a PENDING_RESUBMIT submission")
+        if reuse_active:
+            existing = connection.execute("SELECT * FROM resubmit_tokens WHERE submission_id=? AND status='ACTIVE' AND expires_at>?",
+                                          (submission_id, created_at)).fetchone()
+            if existing:
+                return {"token": existing["token"], "url": f"/resubmit/{existing['token']}",
+                        "expires_at": existing["expires_at"], "required_slots": json.loads(existing["required_slots_json"]),
+                        "slot_reasons": json.loads(existing["slot_reasons_json"])}
         connection.execute(
             "UPDATE resubmit_tokens SET status = 'REVOKED' WHERE submission_id = ? AND status = 'ACTIVE'",
             (submission_id,),
@@ -237,6 +265,31 @@ def get_resubmit_info(database_path: Path, token: str) -> dict[str, Any]:
     }
 
 
+def reserve_resubmission(database_path, token, uploads_by_slot):
+    token_row = _active_token(database_path, token)
+    required = set(json.loads(token_row["required_slots_json"]))
+    if required != set(uploads_by_slot) or not all(uploads_by_slot.values()):
+        raise ResubmitTokenError(422, "Upload every requested slot and no locked slots")
+    child_id = str(uuid.uuid4())
+    now = utc_now()
+    with transaction(database_path) as connection:
+        current = connection.execute("SELECT status,expires_at FROM resubmit_tokens WHERE token=?", (token,)).fetchone()
+        if not current or current["status"] != "ACTIVE" or current["expires_at"] <= now:
+            raise ResubmitTokenError(410, "Resubmission link is unavailable")
+        parent_id = token_row["submission_id"]
+        if connection.execute("SELECT 1 FROM submissions WHERE parent_submission_id=? AND status='processing'", (parent_id,)).fetchone():
+            raise ResubmitTokenError(409, "A resubmission is already being verified")
+        parent = connection.execute("SELECT metadata_json FROM submissions WHERE id=?", (parent_id,)).fetchone()
+        metadata = json.loads(parent["metadata_json"])
+        metadata["parent_submission_id"] = parent_id
+        connection.execute("INSERT INTO submissions(id,parent_submission_id,status,decision_source,metadata_json,created_at,updated_at) VALUES (?, ?, 'processing', 'resubmission', ?, ?, ?)",
+                           (child_id,parent_id,json.dumps(metadata),now,now))
+        count = sum(1 for row in connection.execute("SELECT slot FROM documents WHERE submission_id=?", (parent_id,)) if row["slot"] not in required)
+    return {"child_submission_id": child_id,"parent_submission_id": parent_id,"status": "processing",
+            "docs_inherited_count": count,"docs_reprocessed_count": sum(map(len,uploads_by_slot.values())),
+            "message": "Your resubmission was received and is being verified."}
+
+
 async def process_resubmission(
     database_path: Path,
     upload_dir: Path,
@@ -247,7 +300,9 @@ async def process_resubmission(
     gemini_review_enabled: bool,
     api_key: str,
     model_name: str,
+    child_id: str | None = None,
 ) -> dict[str, Any]:
+    events = RunEvents(database_path, child_id) if child_id else None
     token_row = _active_token(database_path, token)
     required_slots = json.loads(token_row["required_slots_json"])
     missing = sorted(slot for slot in required_slots if not uploads_by_slot.get(slot))
@@ -263,6 +318,8 @@ async def process_resubmission(
         ).fetchone()
         if not parent:
             raise ResubmitTokenError(404, "Parent submission was not found")
+        if not child_id and connection.execute("SELECT 1 FROM submissions WHERE parent_submission_id=? AND status='processing'", (token_row["submission_id"],)).fetchone():
+            raise ResubmitTokenError(409, "A resubmission is already being verified")
         parent_documents = connection.execute(
             "SELECT * FROM documents WHERE submission_id = ? ORDER BY slot, created_at, id",
             (token_row["submission_id"],),
@@ -270,34 +327,42 @@ async def process_resubmission(
         parent_metadata = json.loads(parent["metadata_json"])
 
     now = utc_now()
-    child_id = str(uuid.uuid4())
+    child_id = child_id or str(uuid.uuid4())
     inherited: list[dict[str, Any]] = []
     new_documents: list[dict[str, Any]] = []
     written_paths: list[Path] = []
-    for row in parent_documents:
-        if row["slot"] in required_slots:
-            continue
-        storage_name = str(uuid.UUID(row["storage_name"]))
-        path = (upload_dir.resolve() / storage_name).resolve()
-        if path.parent != upload_dir.resolve() or not path.is_file():
-            raise ResubmitTokenError(409, f"Previously accepted document for {row['slot']} is unavailable")
-        content = path.read_bytes()
-        if hashlib.sha256(content).hexdigest() != row["sha256"]:
-            raise ResubmitTokenError(409, f"Previously accepted document for {row['slot']} failed integrity validation")
-        inherited.append(dict(row))
+    with (events.stage("reuse", "Checking retained document integrity and reusing previous extraction") if events else nullcontext({})) as event:
+        for row in parent_documents:
+            if row["slot"] in required_slots:
+                continue
+            storage_name = str(uuid.UUID(row["storage_name"]))
+            path = (upload_dir.resolve() / storage_name).resolve()
+            if path.parent != upload_dir.resolve() or not path.is_file():
+                raise ResubmitTokenError(409, f"Previously accepted document for {row['slot']} is unavailable")
+            content = path.read_bytes()
+            if hashlib.sha256(content).hexdigest() != row["sha256"]:
+                raise ResubmitTokenError(409, f"Previously accepted document for {row['slot']} failed integrity validation")
+            inherited.append(dict(row))
 
+        event["message"] = f"Retained {len(inherited)} documents without additional AI calls"
+
+    with connect(database_path) as connection:
+        _, policy = active_aop_config(connection)
+    gst_remaining = max(0, int(policy["gstin_retry_budget"]) - sum(
+        int(json.loads(row["stage2_json"]).get("retry_count", 0)) for row in inherited if row["slot"] == "gst_cert"
+    ))
     try:
         for slot, items in uploads_by_slot.items():
             for item in items:
-                stage2 = await classify_and_extract(
-                    item["content"],
-                    item["media_type"],
-                    slot,
+                stage2 = await extract_with_retries(
+                    classify_and_extract, item, gst_budget=gst_remaining, events=events,
                     mock_mode=mock_mode or not gemini_review_enabled,
                     api_key=api_key,
                     model_name=model_name,
                     database_path=database_path,
                 )
+                if slot == "gst_cert":
+                    gst_remaining = max(0, gst_remaining - int(stage2.get("retry_count", 0)))
                 storage_name = str(uuid.uuid4())
                 path = upload_dir / storage_name
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -307,6 +372,7 @@ async def process_resubmission(
                 new_documents.append(
                     {
                         **item,
+                        "original_filename": safe_original_filename(item["original_filename"]),
                         "id": str(uuid.uuid4()),
                         "storage_name": storage_name,
                         "sha256": hashlib.sha256(item["content"]).hexdigest(),
@@ -322,7 +388,7 @@ async def process_resubmission(
     metadata = normalize_metadata(parent_metadata)
     metadata["parent_submission_id"] = token_row["submission_id"]
     try:
-        with transaction(database_path) as connection:
+        with (events.stage("rule_matrix", "Evaluating retained and replacement documents") if events else nullcontext({})) as event, transaction(database_path) as connection:
             current_token = connection.execute(
                 "SELECT status, expires_at FROM resubmit_tokens WHERE token = ?", (token,)
             ).fetchone()
@@ -336,10 +402,12 @@ async def process_resubmission(
                 INSERT INTO submissions(
                     id, parent_submission_id, status, decision_source, metadata_json, aop_version, created_at, updated_at
                 ) VALUES (?, ?, 'processing', 'resubmission', ?, NULL, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET metadata_json=excluded.metadata_json,updated_at=excluded.updated_at
                 """,
                 (child_id, token_row["submission_id"], json.dumps(metadata, sort_keys=True), now, now),
             )
             for row in inherited:
+                row["child_id"] = str(uuid.uuid4())
                 connection.execute(
                     """
                     INSERT INTO documents(
@@ -348,7 +416,7 @@ async def process_resubmission(
                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                     """,
                     (
-                        str(uuid.uuid4()),
+                        row["child_id"],
                         child_id,
                         row["slot"],
                         row["original_filename"],
@@ -386,7 +454,7 @@ async def process_resubmission(
                 )
             documents_for_rules = [
                 {
-                    "id": item["id"],
+                    "id": item["child_id"],
                     "slot": item["slot"],
                     "sha256": item["sha256"],
                     "classification": item["classification"],
@@ -406,7 +474,7 @@ async def process_resubmission(
             others, hashes = _other_submissions(connection, child_id)
             aop_version, aop_config = active_aop_config(connection)
             checks = evaluate_rule_matrix(metadata, documents_for_rules, others, aop_config, hashes)
-            for item in new_documents:
+            for item in documents_for_rules:
                 if item["stage2"].get("needs_human_review"):
                     checks.append(
                         {
@@ -418,13 +486,14 @@ async def process_resubmission(
                         }
                     )
             status = route_decision(checks)
+            event["message"] = f"Rule matrix completed; decision: {status}"
             summary = {
                 "source": "resubmission",
                 "docs_inherited_count": len(inherited),
                 "docs_reprocessed_count": len(new_documents),
                 "documents": [
                     {
-                        "document_id": doc["id"],
+                        "document_id": doc["child_id"],
                         "slot": doc["slot"],
                         "inherited": True,
                         "source": json.loads(doc["stage2_json"]).get("source"),
@@ -493,7 +562,7 @@ async def process_resubmission(
         "status": status,
         "docs_inherited_count": len(inherited),
         "docs_reprocessed_count": len(new_documents),
-        "message": "Your resubmission was received and is being verified.",
+        "message": "Your resubmission was received and verification completed.",
     }
 
 

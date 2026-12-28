@@ -193,7 +193,7 @@ def test_submission_multipart_listing_details_preview_parent_override_and_aop() 
             assert proposal["id"] == proposal_id
             assert proposal["status"] == "DRAFT"
             assert "Aster Example Updated" in proposal["proposed_config"]["aliases"]["legal_names"]
-            assert client.get(f"/api/submissions/{child.json()['id']}").json()["audit"][-1]["event_type"] == "review_override"
+            assert any(event["event_type"] == "review_override" for event in client.get(f"/api/submissions/{child.json()['id']}").json()["audit"])
 
             merged = client.post(
                 f"/api/aop/proposals/{proposal_id}/merge",

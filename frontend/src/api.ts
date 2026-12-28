@@ -59,6 +59,44 @@ export interface AuditEntry {
   [key: string]: unknown;
 }
 
+export interface BulkSuggestion {
+  index: number;
+  filename: string;
+  suggested_slot: string;
+  assigned: boolean;
+  source: string;
+  reason: string;
+}
+export interface BulkResult {
+  suggestions: BulkSuggestion[];
+  missing_slots: string[];
+}
+export interface RunEvent {
+  id: number;
+  stage: string;
+  status: string;
+  message: string;
+  started_at: string;
+  completed_at?: string;
+  duration_ms?: number;
+}
+export interface VendorMessage {
+  id: string;
+  kind: string;
+  recipient: string;
+  subject: string;
+  body: string;
+  status: string;
+  created_at: string;
+}
+export interface ExceptionReport {
+  source: string;
+  human_review_required: boolean;
+  requested_slots: string[];
+  issues: Array<{ check_code: string; status: string; message: string; cause: string; human_review: boolean;
+    ai_suggestion?: { cause: string; explanation: string; recommended_action: string } }>;
+}
+
 export interface Submission {
   id: string;
   vendor_name?: string;
@@ -77,6 +115,9 @@ export interface Submission {
   children?: Array<string | { id?: string; submission_id?: string; status?: string }>;
   active_resubmit_link?: ResubmitLink | null;
   aop_proposal_id?: string | null;
+  run_events?: RunEvent[];
+  vendor_messages?: VendorMessage[];
+  exception_report?: ExceptionReport | null;
   [key: string]: unknown;
 }
 
@@ -751,7 +792,7 @@ export const api = {
     return normalizeResubmitInfo(await request<unknown>(`/resubmit/${encodeURIComponent(token)}`));
   },
   async submitResubmission(token: string, data: FormData): Promise<ResubmitResult> {
-    return normalizeResubmitResult(await request<unknown>(`/resubmit/${encodeURIComponent(token)}`, {
+    return normalizeResubmitResult(await request<unknown>(`/resubmit/${encodeURIComponent(token)}?live=true`, {
       method: "POST",
       body: data,
     }));
@@ -759,8 +800,11 @@ export const api = {
   async submissionDiff(id: string): Promise<SubmissionDiff> {
     return normalizeSubmissionDiff(await request<unknown>(`/submissions/${encodeURIComponent(id)}/diff`));
   },
+  async classifyBulk(data: FormData, msme: boolean): Promise<BulkResult> {
+    return request<BulkResult>(`/ingestion/classify?msme=${msme}`, { method: "POST", body: data });
+  },
   async createSubmission(data: FormData): Promise<Submission> {
-    const value = await request<unknown>("/submissions", { method: "POST", body: data });
+    const value = await request<unknown>("/submissions?live=true", { method: "POST", body: data });
     return normalizeSubmission(value);
   },
   async override(id: string, payload: OverridePayload): Promise<Submission> {
@@ -842,8 +886,9 @@ export function humanize(value?: string): string {
 
 export function statusTone(value?: string): string {
   const status = (value ?? "").toLowerCase();
-  if (/pass|approved|complete|success|verified|clear/.test(status)) return "good";
   if (/fail|reject|error|blocked/.test(status)) return "bad";
+  if (/incomplete/.test(status)) return "warn";
+  if (/pass|approved|complete|success|verified|clear|^sent$/.test(status)) return "good";
   if (/review|manual|override|warning|pending|running|process|incomplete/.test(status)) return "warn";
   return "neutral";
 }

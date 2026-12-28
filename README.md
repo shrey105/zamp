@@ -87,3 +87,32 @@ Set-Location frontend
 npm run typecheck
 npm run build
 ```
+
+## AI onboarding automation (feature branch)
+
+### Walk through the new workflow
+
+1. Start a new submission. Enter the declared contact and company details.
+2. Use **Smart bulk upload** to select a batch of PDF/JPG/PNG documents. Gemini suggests document slots from the content in live mode; in mock mode it only offers clearly labelled filename hints. Confirm/edit each mapping before submission. Unknown or conflicting slots must be resolved manually. The form shows outstanding required documents; an incomplete submission is allowed explicitly.
+3. Submit the package. The dashboard immediately opens the processing run (HTTP 202) and reads actual persisted lifecycle events every second. Review extraction/retry results, the rule matrix, and the recorded decision.
+4. Review **Exception resolution**. Gemini may suggest a possible cause or an action for an existing failed/review check, but cannot change a rule, a decision, or a resubmission scope. Deterministic guidance is used if AI is disabled/unavailable.
+5. Review **Vendor communication**. Correctable missing/invalid documents can automatically generate a scoped link and a personalized notification with the exact slots to replace. Cross-vendor duplicates and identity/banking mismatches go to reviewer attention instead of being automatically resolved. The actual email content is built from deterministic rules; Gemini may select a safe wording style, and its unrestricted proposals stay reviewer-facing.
+6. Open the link in a separate window and upload the requested corrections. The child run is created immediately, reuses unchanged files and extractions, and shows its own live timeline. The vendor portal does not expose the reviewer dashboard link.
+
+### Intelligent extraction retries
+
+The extraction service checks PAN, GSTIN, CIN, Udyam, IFSC and account-number evidence against existing deterministic format functions. It makes a targeted second reading for missing/invalid identifiers; on images it can use a contrast-enhanced copy, while retaining the original file unchanged. The active AOP's GSTIN retry budget (0–2) is shared across GST documents, including retained retry history. Other supported slots get at most one retry. Each retry has a separate cache key and records the field readings, source, and recovery status. Already-valid values are not overwritten. The model must never construct a valid-looking identifier from a checksum or replace a valid mismatch. Unresolved extraction uncertainty goes to human review; deterministic hard failures remain authoritative.
+
+### Vendor communications and follow-ups
+
+Default `EMAIL_DELIVERY=outbox` records notifications as **simulated**, including with live Gemini. No email leaves the application. The outbox shows the recipient, subject, body and explicit delivery status. For local SMTP staging only, set `MOCK_MODE=false`, `EMAIL_DELIVERY=smtp`, `PUBLIC_APP_URL` to a reachable HTTPS URL, `SMTP_HOST`, `SMTP_PORT` (STARTTLS), `SMTP_FROM` and optional login credentials. Set `OPERATIONS_EMAIL` for escalation. Do not expose this unauthenticated MVP publicly or send actual vendor data without adding access controls, consent, and an approved transport.
+
+An in-process worker checks the outbox and outstanding active tokens every minute while the server is running. It records one reminder after 48 hours and one escalation after five days if no child has been submitted. Duplicate notifications of the same decision/type are suppressed per submission. Simulated or successfully sent initial notices are eligible; no recipient, SMTP failure or unknown delivery is explicitly recorded instead of claiming delivery. The workflow does not automatically resend on an ambiguous SMTP outcome.
+
+### Architecture and limits
+
+- No LangGraph dependency is needed: the workflow uses typed FastAPI services, bounded conditional retry loops, and human-controlled AOP changes.
+- `POST /api/ingestion/classify` returns suggestions; documents must still pass normal validation/extraction during submission. Mixed-document PDFs need manual splitting; AI slot suggestions are not accepted as verification.
+- The frontend uses `POST /api/submissions?live=true` and `POST /api/resubmit/{token}?live=true` for async processing. Existing synchronous clients retain their original API behavior.
+- SQLite stores `run_events`, `exception_reports`, and `vendor_messages`. The initial and scoped live jobs use FastAPI background tasks in one process, not a durable distributed queue. If the process restarts during a run, it marks the job interrupted and does not claim completion; upload again to retry. Keep one server worker for this MVP.
+- Live Gemini and SMTP need your own credentials. Tests exercise mocked model outputs, not real provider accuracy or mail delivery. Production use still requires authentication, access-controlled storage, malware scanning, consent, reliable queueing, and delivery reconciliation.

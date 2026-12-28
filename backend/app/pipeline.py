@@ -4,6 +4,7 @@ import hashlib
 import json
 import sqlite3
 import uuid
+from contextlib import nullcontext
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,8 @@ from pypdf import PdfWriter
 from .db import connect, transaction
 from .fixtures import demo_fixtures
 from .gemini import classify_and_extract, utc_now
+from .extraction_service import extract_with_retries
+from .run_events import RunEvents
 from .models import OverrideRequest, SubmissionMetadata
 from .aop_service import (
     active_aop_config,
@@ -114,7 +117,8 @@ def _other_submissions(
     submission_id: str,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     rows = connection.execute(
-        "SELECT id, parent_submission_id, metadata_json FROM submissions ORDER BY created_at"
+        "SELECT id, parent_submission_id, metadata_json FROM submissions WHERE status NOT IN ('processing','processing_failed') OR id = ? ORDER BY created_at",
+        (submission_id,)
     ).fetchall()
     related: dict[str, set[str]] = {}
     for row in rows:
@@ -195,6 +199,7 @@ def _save_submission(
                 INSERT INTO submissions(
                     id, parent_submission_id, status, decision_source, metadata_json, created_at, updated_at
                 ) VALUES (?, ?, 'processing', ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET metadata_json=excluded.metadata_json, updated_at=excluded.updated_at
                 """,
                 (submission_id, parent_id, source, json.dumps(metadata, sort_keys=True), now, now),
             )
@@ -329,9 +334,11 @@ async def create_submission(
     api_key: str,
     model_name: str,
     max_upload_bytes: int,
+    submission_id: str | None = None,
 ) -> dict[str, Any]:
     metadata = normalize_metadata(raw_metadata)
-    submission_id = str(uuid.uuid4())
+    events = RunEvents(database_path, submission_id) if submission_id else None
+    submission_id = submission_id or str(uuid.uuid4())
     parent_id = metadata.get("parent_submission_id")
     if parent_id and not isinstance(parent_id, str):
         raise ValueError("parent_submission_id must be a UUID string")
@@ -387,18 +394,26 @@ async def create_submission(
                     "carried_forward": True,
                 }
             )
+    with connect(database_path) as connection:
+        _, policy = active_aop_config(connection)
+    gst_remaining = max(0, int(policy["gstin_retry_budget"]) - sum(
+        int(item["stage2"].get("retry_count", 0)) for item in staged_files if item["slot"] == "gst_cert"
+    ))
     for item in files:
-        stage2 = await classify_and_extract(
-            item["content"],
-            item["media_type"],
-            item["slot"],
+        stage2 = await extract_with_retries(
+            classify_and_extract, item, gst_budget=gst_remaining, events=events,
             mock_mode=mock_mode or not gemini_review_enabled,
             api_key=api_key,
             model_name=model_name,
             database_path=database_path,
         )
+        if item["slot"] == "gst_cert":
+            gst_remaining = max(0, gst_remaining - int(stage2.get("retry_count", 0)))
         staged_files.append({**item, "stage2": stage2})
-    return _save_submission(database_path, upload_dir, submission_id, parent_id, metadata, staged_files)
+    with (events.stage("rule_matrix", "Running deterministic rule matrix and routing decision") if events else nullcontext({})) as event:
+        result = _save_submission(database_path, upload_dir, submission_id, parent_id, metadata, staged_files)
+        event["message"] = f"Rule matrix completed; decision: {result['status']}"
+    return result
 
 
 def _demo_pdf(label: str) -> bytes:
@@ -490,6 +505,8 @@ def apply_override(database_path: Path, submission_id: str, payload: OverrideReq
         submission = connection.execute("SELECT id, status FROM submissions WHERE id = ?", (submission_id,)).fetchone()
         if not submission:
             raise KeyError(submission_id)
+        if submission["status"] == "processing":
+            raise ValueError("Wait for verification to finish before overriding")
         aop_proposal_id: str | None = None
         if payload.save_alias_to_aop:
             base_version, current_config = active_aop_config(connection)
