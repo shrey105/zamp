@@ -55,6 +55,13 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/demo/seed
 
 The SQLite database and uploaded files are created locally under `backend\data` and `backend\uploads`.
 
+## Reviewer workflows
+
+- For a submission marked **Pending resubmit** or **Incomplete**, open its live run and generate a scoped resubmission link. The vendor portal only accepts the flagged document slots; previously accepted files and their extractions are reused in a new child submission. The child run exposes a before/after comparison.
+- In **AOP rules**, draft a rule from a plain-English note. Mock mode uses a deterministic parser; live mode uses the configured Gemini model. Review the typed patch and regression replay before merging. Regressions require explicit acknowledgement, and a proposal cannot merge if the active AOP version changed since it was drafted.
+- Saving verified aliases from a reviewer decision creates a **DRAFT** AOP proposal; it does not change the active policy. An authorized reviewer must merge the proposal to create the next AOP version.
+- Supported proposal operations cover verified name aliases, configured name/retry thresholds, bank-letter age, MSME document pairing, bank-letter trade names, agreement signatures, and CBRE-form stamps. Requests outside this configuration scope remain unsupported drafts.
+
 ## Gemini mode
 
 Mock mode is intended for offline development and demos; it does not extract data from arbitrary uploaded documents. Use the seeded examples for an offline demo. To extract real uploads with Gemini, edit `backend\.env`, set `MOCK_MODE=false`, keep `ENABLE_GEMINI_REVIEW=true`, and provide `GEMINI_API_KEY`. Set `GEMINI_MODEL` to choose a model. Never commit `.env` or a real API key.
@@ -63,7 +70,7 @@ The Gemini integration is optional; deterministic validation remains authoritati
 
 ## MVP limitations
 
-This prototype has no authentication or antivirus scanning. Keep it bound to localhost and do not expose it to an untrusted network. Live Gemini calls were not tested; mock mode is the default.
+This prototype has no authentication or antivirus scanning. Keep it bound to localhost and do not expose it to an untrusted network. Live Gemini document extraction and AOP drafting are optional; mock mode is the default.
 
 ## Tests
 

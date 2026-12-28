@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from collections import Counter
 from collections.abc import Iterable
+from datetime import date, datetime, timezone
 from difflib import SequenceMatcher
 from typing import Any
 
@@ -175,6 +176,16 @@ def _signal(document: dict[str, Any], name: str) -> bool | None:
     return value if isinstance(value, bool) else None
 
 
+def _parse_iso_date(value: Any) -> date | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    candidate = value.strip()
+    try:
+        return date.fromisoformat(candidate[:10])
+    except ValueError:
+        return None
+
+
 def evaluate_rule_matrix(
     metadata: dict[str, Any],
     documents: list[dict[str, Any]],
@@ -183,6 +194,25 @@ def evaluate_rule_matrix(
     other_document_hashes: Iterable[str] = (),
 ) -> list[dict[str, Any]]:
     checks: list[dict[str, Any]] = []
+    aop_config = aop_aliases
+    aliases = aop_config.get("aliases", aop_config)
+    policies = {
+        "max_bank_letter_age_days": None,
+        "require_msme_pair_when_declared": True,
+        "allow_trade_name_on_bank_letter": False,
+        "require_counterparty_signature": True,
+        "require_company_stamp_on_cbre_form": True,
+    }
+    policies.update({key: value for key, value in aop_config.items() if key in policies})
+    thresholds = {
+        "legal_name_auto_pass_threshold": 0.90,
+        "legal_name_review_floor": 0.75,
+        "bank_name_auto_pass_threshold": 0.90,
+        "bank_name_review_floor": 0.75,
+        "near_dup_name_threshold": 0.75,
+        "gstin_retry_budget": 1,
+    }
+    thresholds.update({key: value for key, value in aop_config.items() if key in thresholds})
     effective_metadata = dict(metadata)
     if not _first_value(effective_metadata, "legal_name", "company_name", "company_legal_name", "vendor_name"):
         effective_metadata["legal_name"] = _extracted_value(
@@ -231,7 +261,9 @@ def evaluate_rule_matrix(
         if _first_value(effective_metadata, "udyam_number", "udyam_no") or "udyam_cert" in doc_slots:
             msme_value = True
 
-    msme_docs_required = bool(msme_value) or bool({"udyam_cert", "msmed_declaration"} & doc_slots)
+    msme_docs_required = bool(policies["require_msme_pair_when_declared"]) and (
+        bool(msme_value) or bool({"udyam_cert", "msmed_declaration"} & doc_slots)
+    )
     required_slots = set(ALWAYS_REQUIRED_SLOTS)
     if msme_docs_required:
         required_slots.update({"udyam_cert", "msmed_declaration"})
@@ -297,6 +329,23 @@ def evaluate_rule_matrix(
             pan=pan,
             gstin_pan=gstin[2:12],
         )
+    gstin_retry_count = 0
+    for document in documents:
+        stage2 = document.get("stage2") or {}
+        retry_count = stage2.get("retry_count", 0) if isinstance(stage2, dict) else 0
+        if document.get("slot") == "gst_cert" and isinstance(retry_count, (int, float)) and not isinstance(retry_count, bool):
+            gstin_retry_count += int(retry_count)
+    retry_budget = int(thresholds["gstin_retry_budget"])
+    add(
+        "gstin_retry_budget",
+        "fail" if gstin_retry_count > retry_budget else "pass",
+        "error" if gstin_retry_count > retry_budget else "info",
+        "GSTIN extraction retries exceed the configured budget"
+        if gstin_retry_count > retry_budget
+        else "GSTIN extraction retries are within the configured budget",
+        retry_count=gstin_retry_count,
+        retry_budget=retry_budget,
+    )
 
     entity_type = str(metadata.get("entity_type", "company")).casefold()
     if cin:
@@ -361,12 +410,12 @@ def evaluate_rule_matrix(
 
     legal_aliases = {
         normalize_name(value)
-        for value in (aop_aliases.get("legal_names") or [])
+        for value in (aliases.get("legal_names") or [])
         if isinstance(value, str) and normalize_name(value)
     }
     bank_aliases = {
         normalize_name(value)
-        for value in (aop_aliases.get("bank_holders") or [])
+        for value in (aliases.get("bank_holders") or [])
         if isinstance(value, str) and normalize_name(value)
     }
     identity_outcomes: list[str] = []
@@ -380,19 +429,94 @@ def evaluate_rule_matrix(
                 identity_outcomes.append("pass")
             else:
                 ratio = SequenceMatcher(None, expected, candidate).ratio()
-                identity_outcomes.append("pass" if ratio >= 0.90 else "review" if ratio >= 0.75 else "fail")
+                identity_outcomes.append(
+                    "pass"
+                    if ratio >= float(thresholds["legal_name_auto_pass_threshold"])
+                    else "review"
+                    if ratio >= float(thresholds["legal_name_review_floor"])
+                    else "fail"
+                )
         candidate_holder = _first_value(fields, "bank_holder", "bank_account_holder", "account_holder")
+        trade_name_matches = (
+            document.get("slot") == "bank_certificate"
+            and policies["allow_trade_name_on_bank_letter"]
+            and bool(candidate_name)
+            and normalize_name(candidate_name) == normalize_name(legal_name)
+        )
+        if (
+            not candidate_holder
+            and document.get("slot") == "bank_certificate"
+            and policies["allow_trade_name_on_bank_letter"]
+        ):
+            candidate_holder = candidate_name
         if candidate_holder and bank_holder:
             expected_holder, candidate_holder_norm = normalize_name(bank_holder), normalize_name(candidate_holder)
-            if candidate_holder_norm == expected_holder or candidate_holder_norm in bank_aliases:
+            if (
+                candidate_holder_norm == expected_holder
+                or candidate_holder_norm in bank_aliases
+                or trade_name_matches
+                or (
+                    document.get("slot") == "bank_certificate"
+                    and policies["allow_trade_name_on_bank_letter"]
+                    and candidate_holder_norm == normalize_name(legal_name)
+                )
+            ):
                 bank_identity_outcomes.append("pass")
             else:
                 ratio = SequenceMatcher(None, expected_holder, candidate_holder_norm).ratio()
-                bank_identity_outcomes.append("pass" if ratio >= 0.90 else "review" if ratio >= 0.75 else "fail")
+                bank_identity_outcomes.append(
+                    "pass"
+                    if ratio >= float(thresholds["bank_name_auto_pass_threshold"])
+                    else "review"
+                    if ratio >= float(thresholds["bank_name_review_floor"])
+                    else "fail"
+                )
     identity_status = "fail" if "fail" in identity_outcomes else "review" if "review" in identity_outcomes or not identity_outcomes else "pass"
     bank_identity_status = "fail" if "fail" in bank_identity_outcomes else "review" if "review" in bank_identity_outcomes or not bank_identity_outcomes else "pass"
     add("identity_name_match", identity_status, "error" if identity_status == "fail" else "warning", "Document names match the legal name or approved AOP alias" if identity_status == "pass" else "Legal-name identity needs reviewer attention")
     add("bank_holder_match", bank_identity_status, "error" if bank_identity_status == "fail" else "warning", "Bank holder matches the declared holder or approved AOP alias" if bank_identity_status == "pass" else "Bank-holder identity needs reviewer attention")
+
+    normalized_legal = normalize_name(legal_name)
+    similar_vendor_names = []
+    for other in other_submissions:
+        other_metadata = other.get("metadata") or {}
+        other_name = _first_value(other_metadata, "legal_name", "company_name", "company_legal_name")
+        normalized_other = normalize_name(other_name)
+        if normalized_legal and normalized_other and normalized_legal != normalized_other:
+            similarity = SequenceMatcher(None, normalized_legal, normalized_other).ratio()
+            if similarity >= float(thresholds["near_dup_name_threshold"]):
+                similar_vendor_names.append(other_name)
+    add(
+        "near_duplicate_vendor_name",
+        "review" if similar_vendor_names else "pass",
+        "warning" if similar_vendor_names else "info",
+        "A similar vendor legal name exists and should be reviewed"
+        if similar_vendor_names
+        else "No near-duplicate vendor legal names found",
+        similar_names=similar_vendor_names,
+        threshold=thresholds["near_dup_name_threshold"],
+    )
+
+    max_bank_letter_age = policies["max_bank_letter_age_days"]
+    if max_bank_letter_age is not None:
+        for document in documents:
+            if document.get("slot") != "bank_certificate":
+                continue
+            fields = _fields(document)
+            issued = _parse_iso_date(fields.get("issue_date") or fields.get("bank_letter_date"))
+            age_days = (datetime.now(timezone.utc).date() - issued).days if issued else None
+            add(
+                f"bank_letter_age_{document.get('id', 'document')}",
+                "fail" if age_days is not None and age_days > int(max_bank_letter_age) else "review" if age_days is None else "pass",
+                "error" if age_days is not None and age_days > int(max_bank_letter_age) else "warning",
+                "Bank letter is older than the configured maximum age"
+                if age_days is not None and age_days > int(max_bank_letter_age)
+                else "Bank-letter date could not be verified"
+                if age_days is None
+                else "Bank letter is within the configured age limit",
+                age_days=age_days,
+                max_age_days=max_bank_letter_age,
+            )
 
     for document in documents:
         slot = document["slot"]
@@ -425,6 +549,10 @@ def evaluate_rule_matrix(
         "cbre_vendor_form": ("signature_present", "stamp_present"),
         "bank_certificate": ("signature_present", "stamp_present"),
     }.items():
+        if slot == "signed_agreement" and not policies["require_counterparty_signature"]:
+            expected_signals = tuple(signal for signal in expected_signals if signal != "signature_present")
+        if slot == "cbre_vendor_form" and not policies["require_company_stamp_on_cbre_form"]:
+            expected_signals = tuple(signal for signal in expected_signals if signal != "stamp_present")
         matching = [document for document in documents if document["slot"] == slot]
         if not matching:
             continue

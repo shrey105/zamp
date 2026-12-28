@@ -72,7 +72,101 @@ export interface Submission {
   documents?: SubmissionDocument[];
   audit_trail?: AuditEntry[];
   audit?: AuditEntry[];
+  parent_submission_id?: string;
+  child_submission_ids?: string[];
+  children?: Array<string | { id?: string; submission_id?: string; status?: string }>;
+  active_resubmit_link?: ResubmitLink | null;
+  aop_proposal_id?: string | null;
   [key: string]: unknown;
+}
+
+export interface ResubmitLink {
+  token: string;
+  url: string;
+  expires_at: string;
+  required_slots: string[];
+  slot_reasons: Record<string, string[]>;
+}
+
+export interface ResubmitInfo {
+  submission_id: string;
+  legal_name: string;
+  expires_at: string;
+  required_slots: string[];
+  slot_reasons: Record<string, string[]>;
+  accepted_docs: Array<{ doc_slot: string; original_filename: string }>;
+}
+
+export interface ResubmitResult {
+  child_submission_id: string;
+  parent_submission_id: string;
+  status: string;
+  docs_inherited_count: number;
+  docs_reprocessed_count: number;
+  message: string;
+}
+
+export interface SubmissionDiff {
+  parent_id: string;
+  child_id: string;
+  parent_status: string;
+  child_status: string;
+  parent_aop_version: string | number | null;
+  child_aop_version: string | number | null;
+  docs_inherited_count: number;
+  docs_reprocessed_count: number;
+  doc_changes: Array<{
+    doc_slot: string;
+    change_type: string;
+    old_filename: string | null;
+    new_filename: string | null;
+    ai_reprocessed: boolean;
+  }>;
+  check_changes: Array<{
+    category: string;
+    rule_code: string;
+    doc_slot: string | null;
+    change_type: string;
+    before_status: string | null;
+    after_status: string | null;
+    before_value: unknown;
+    after_value: unknown;
+    after_detail: string | null;
+  }>;
+}
+
+export interface AopProposal {
+  id: string;
+  base_version: string | number;
+  source_submission_id: string | null;
+  reviewer_name: string;
+  override_note: string;
+  proposed_patch: unknown;
+  proposed_config: unknown;
+  diff_summary: unknown;
+  ai_rationale: string | null;
+  unsupported_reason: string | null;
+  dry_run_report: unknown;
+  status: string;
+  merged_version: string | number | null;
+  created_at: string;
+  decided_at: string | null;
+}
+
+export interface ProposeAopPayload {
+  override_note: string;
+  reviewer_name: string;
+  source_submission_id?: string;
+}
+
+export interface MergeProposalPayload {
+  reviewer_name: string;
+  acknowledge_regressions?: boolean;
+}
+
+export interface DiscardProposalPayload {
+  reviewer_name: string;
+  reason?: string;
 }
 
 export interface AopRule {
@@ -314,6 +408,30 @@ function normalizeAudit(value: unknown): AuditEntry[] {
   });
 }
 
+function asRecord(value: unknown): JsonRecord | undefined {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as JsonRecord : undefined;
+}
+
+function normalizeSlotReasons(value: unknown): Record<string, string[]> {
+  const reasons = asRecord(value) ?? {};
+  return Object.fromEntries(Object.entries(reasons).map(([slot, entries]) => [
+    slot,
+    Array.isArray(entries) ? entries.map(String) : typeof entries === "string" ? [entries] : [],
+  ]));
+}
+
+function normalizeResubmitLink(value: unknown): ResubmitLink | null {
+  const link = asRecord(value);
+  if (!link || typeof link.token !== "string" || typeof link.url !== "string") return null;
+  return {
+    token: link.token,
+    url: link.url,
+    expires_at: String(link.expires_at ?? link.expiry ?? link.expires ?? ""),
+    required_slots: Array.isArray(link.required_slots) ? link.required_slots.map(String) : [],
+    slot_reasons: normalizeSlotReasons(link.slot_reasons ?? link.reasons),
+  };
+}
+
 function normalizeSubmission(value: unknown, fallbackId?: string, requireDetails = false): Submission {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new ApiError("Unexpected submission response shape.", -1);
@@ -382,8 +500,119 @@ function normalizeSubmission(value: unknown, fallbackId?: string, requireDetails
     documents: normalizeDocuments(docs),
     checks: normalizeChecks(checks),
     audit_trail: normalizeAudit(audit),
+    parent_submission_id: row.parent_submission_id == null && row.parent_id == null
+      ? undefined
+      : String(row.parent_submission_id ?? row.parent_id),
+    child_submission_ids: Array.isArray(row.child_submission_ids) ? row.child_submission_ids.map(String) : undefined,
+    children: Array.isArray(row.children) ? row.children as Submission["children"] : undefined,
+    active_resubmit_link: normalizeResubmitLink(row.active_resubmit_link),
     metadata,
   } as Submission;
+}
+
+function normalizeResubmitInfo(value: unknown): ResubmitInfo {
+  const row = asRecord(value);
+  if (!row || row.submission_id == null || !Array.isArray(row.required_slots)) {
+    throw new ApiError("The resubmission link response is incomplete or unavailable.", -1);
+  }
+  const accepted = Array.isArray(row.accepted_docs) ? row.accepted_docs : [];
+  return {
+    submission_id: String(row.submission_id),
+    legal_name: String(row.legal_name ?? "Vendor"),
+    expires_at: String(row.expires_at ?? row.expiry ?? ""),
+    required_slots: row.required_slots.map(String),
+    slot_reasons: normalizeSlotReasons(row.slot_reasons ?? row.reasons),
+    accepted_docs: accepted.flatMap((entry) => {
+      const doc = asRecord(entry);
+      return doc && typeof doc.doc_slot === "string"
+        ? [{ doc_slot: doc.doc_slot, original_filename: String(doc.original_filename ?? "") }]
+        : [];
+    }),
+  };
+}
+
+function normalizeResubmitResult(value: unknown): ResubmitResult {
+  const row = asRecord(value);
+  if (!row || row.child_submission_id == null || row.parent_submission_id == null) {
+    throw new ApiError("The resubmission response is missing its submission IDs.", -1);
+  }
+  return {
+    child_submission_id: String(row.child_submission_id),
+    parent_submission_id: String(row.parent_submission_id),
+    status: String(row.status ?? "Submitted"),
+    docs_inherited_count: Number(row.docs_inherited_count ?? 0),
+    docs_reprocessed_count: Number(row.docs_reprocessed_count ?? 0),
+    message: String(row.message ?? "Your updated documents were submitted."),
+  };
+}
+
+function normalizeSubmissionDiff(value: unknown): SubmissionDiff {
+  const row = asRecord(value);
+  if (!row || row.parent_id == null || row.child_id == null) {
+    throw new ApiError("The submission comparison response is incomplete.", -1);
+  }
+  const docChanges = Array.isArray(row.doc_changes) ? row.doc_changes : [];
+  const checkChanges = Array.isArray(row.check_changes) ? row.check_changes : [];
+  return {
+    parent_id: String(row.parent_id),
+    child_id: String(row.child_id),
+    parent_status: String(row.parent_status ?? "Unknown"),
+    child_status: String(row.child_status ?? "Unknown"),
+    parent_aop_version: typeof row.parent_aop_version === "string" || typeof row.parent_aop_version === "number" ? row.parent_aop_version : null,
+    child_aop_version: typeof row.child_aop_version === "string" || typeof row.child_aop_version === "number" ? row.child_aop_version : null,
+    docs_inherited_count: Number(row.docs_inherited_count ?? 0),
+    docs_reprocessed_count: Number(row.docs_reprocessed_count ?? 0),
+    doc_changes: docChanges.flatMap((entry) => {
+      const change = asRecord(entry);
+      return change ? [{
+        doc_slot: String(change.doc_slot ?? "Document"),
+        change_type: String(change.change_type ?? "changed"),
+        old_filename: change.old_filename == null ? null : String(change.old_filename),
+        new_filename: change.new_filename == null ? null : String(change.new_filename),
+        ai_reprocessed: Boolean(change.ai_reprocessed),
+      }] : [];
+    }),
+    check_changes: checkChanges.flatMap((entry) => {
+      const change = asRecord(entry);
+      return change ? [{
+        category: String(change.category ?? "Check"),
+        rule_code: String(change.rule_code ?? ""),
+        doc_slot: change.doc_slot == null ? null : String(change.doc_slot),
+        change_type: String(change.change_type ?? "changed"),
+        before_status: change.before_status == null ? null : String(change.before_status),
+        after_status: change.after_status == null ? null : String(change.after_status),
+        before_value: change.before_value ?? change.before,
+        after_value: change.after_value ?? change.after,
+        after_detail: change.after_detail == null ? null : String(change.after_detail),
+      }] : [];
+    }),
+  };
+}
+
+function normalizeProposal(value: unknown, fallback?: AopProposal): AopProposal {
+  const outer = asRecord(value);
+  const row = asRecord(outer?.proposal) ?? asRecord(outer?.merge_result) ?? outer;
+  if (!row || (row.id == null && !fallback) || (row.status == null && row.merged_version == null && !fallback)) {
+    throw new ApiError("The AOP proposal response is incomplete.", -1);
+  }
+  const merged = { ...fallback, ...row };
+  return {
+    id: String(merged.id),
+    base_version: typeof merged.base_version === "number" ? merged.base_version : String(merged.base_version ?? ""),
+    source_submission_id: merged.source_submission_id == null ? null : String(merged.source_submission_id),
+    reviewer_name: String(merged.reviewer_name ?? ""),
+    override_note: String(merged.override_note ?? ""),
+    proposed_patch: merged.proposed_patch,
+    proposed_config: merged.proposed_config,
+    diff_summary: merged.diff_summary,
+    ai_rationale: merged.ai_rationale == null ? null : String(merged.ai_rationale),
+    unsupported_reason: merged.unsupported_reason == null ? null : String(merged.unsupported_reason),
+    dry_run_report: merged.dry_run_report,
+    status: String(row.status ?? (row.merged_version != null ? "MERGED" : fallback?.status ?? "")),
+    merged_version: typeof merged.merged_version === "number" || typeof merged.merged_version === "string" ? merged.merged_version : null,
+    created_at: String(merged.created_at ?? ""),
+    decided_at: merged.decided_at == null ? null : String(merged.decided_at),
+  };
 }
 
 function normalizeAopVersion(value: unknown, requireRules: boolean): AopVersion {
@@ -509,6 +738,27 @@ export const api = {
     const value = await request<unknown>(`/submissions/${encodeURIComponent(id)}`);
     return normalizeSubmission(value, id, true);
   },
+  async createResubmitLink(id: string, payload: { reviewer_name: string; expires_in_days?: number }): Promise<ResubmitLink> {
+    const value = await request<unknown>(`/submissions/${encodeURIComponent(id)}/resubmit-link`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    const link = normalizeResubmitLink(value);
+    if (!link) throw new ApiError("The API returned an invalid resubmission link.", -1);
+    return link;
+  },
+  async resubmitInfo(token: string): Promise<ResubmitInfo> {
+    return normalizeResubmitInfo(await request<unknown>(`/resubmit/${encodeURIComponent(token)}`));
+  },
+  async submitResubmission(token: string, data: FormData): Promise<ResubmitResult> {
+    return normalizeResubmitResult(await request<unknown>(`/resubmit/${encodeURIComponent(token)}`, {
+      method: "POST",
+      body: data,
+    }));
+  },
+  async submissionDiff(id: string): Promise<SubmissionDiff> {
+    return normalizeSubmissionDiff(await request<unknown>(`/submissions/${encodeURIComponent(id)}/diff`));
+  },
   async createSubmission(data: FormData): Promise<Submission> {
     const value = await request<unknown>("/submissions", { method: "POST", body: data });
     return normalizeSubmission(value);
@@ -545,6 +795,31 @@ export const api = {
   async aop(): Promise<AopResponse> {
     const value = await request<unknown>("/aop");
     return normalizeAop(value);
+  },
+  async proposeAop(payload: ProposeAopPayload): Promise<AopProposal> {
+    return normalizeProposal(await request<unknown>("/aop/propose", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }));
+  },
+  async aopProposals(status = "DRAFT"): Promise<AopProposal[]> {
+    const value = await request<unknown>(`/aop/proposals?status=${encodeURIComponent(status)}`);
+    return unwrapList<unknown>(value, ["proposals", "items", "results"]).map((item) => normalizeProposal(item));
+  },
+  async dryRunProposal(id: string, fallback?: AopProposal): Promise<AopProposal> {
+    return normalizeProposal(await request<unknown>(`/aop/proposals/${encodeURIComponent(id)}/dry-run`, { method: "POST" }), fallback);
+  },
+  async mergeProposal(id: string, payload: MergeProposalPayload, fallback?: AopProposal): Promise<AopProposal> {
+    return normalizeProposal(await request<unknown>(`/aop/proposals/${encodeURIComponent(id)}/merge`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }), fallback);
+  },
+  async discardProposal(id: string, payload: DiscardProposalPayload, fallback?: AopProposal): Promise<AopProposal> {
+    return normalizeProposal(await request<unknown>(`/aop/proposals/${encodeURIComponent(id)}/discard`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }), fallback);
   },
 };
 

@@ -14,6 +14,15 @@ from .db import connect, transaction
 from .fixtures import demo_fixtures
 from .gemini import classify_and_extract, utc_now
 from .models import OverrideRequest, SubmissionMetadata
+from .aop_service import (
+    active_aop_config,
+    apply_patch,
+    config_for_version_row,
+    new_proposal_id,
+    normalize_aop_config,
+    proposal_diff_summary,
+    run_regression_dry_run,
+)
 from .security import safe_original_filename
 from .validators import evaluate_rule_matrix, route_decision
 
@@ -98,11 +107,6 @@ def normalize_metadata(raw_metadata: dict[str, Any]) -> dict[str, Any]:
         except (ValueError, TypeError, AttributeError) as exc:
             raise ValueError("parent_submission_id must be a UUID string") from exc
     return metadata
-
-
-def _active_aop_aliases(connection: sqlite3.Connection) -> dict[str, Any]:
-    row = connection.execute("SELECT aliases_json FROM aop_versions WHERE is_active = 1").fetchone()
-    return json.loads(row["aliases_json"]) if row else {"legal_names": [], "bank_holders": []}
 
 
 def _other_submissions(
@@ -227,11 +231,12 @@ def _save_submission(
                 for item in prepared
             ]
             other_submissions, other_hashes = _other_submissions(connection, submission_id)
+            aop_version, aop_config = active_aop_config(connection)
             checks = evaluate_rule_matrix(
                 metadata,
                 documents_for_rules,
                 other_submissions,
-                _active_aop_aliases(connection),
+                aop_config,
                 other_hashes,
             )
             for item in prepared:
@@ -262,10 +267,10 @@ def _save_submission(
             }
             connection.execute(
                 """
-                UPDATE submissions SET status = ?, rule_matrix_json = ?, stage2_summary_json = ?, updated_at = ?
+                UPDATE submissions SET status = ?, rule_matrix_json = ?, stage2_summary_json = ?, aop_version = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (status, json.dumps(checks), json.dumps(stage2_summary), now, submission_id),
+                (status, json.dumps(checks), json.dumps(stage2_summary), aop_version, now, submission_id),
             )
             connection.executemany(
                 """
@@ -461,11 +466,13 @@ def _document_count(database_path: Path, submission_id: str) -> int:
 def get_aop(database_path: Path) -> dict[str, Any]:
     with connect(database_path) as connection:
         rows = connection.execute("SELECT * FROM aop_versions ORDER BY version DESC").fetchall()
+    active_version = int(rows[0]["version"]) if rows else None
     versions = [
         {
             "version": row["version"],
-            "active": bool(row["is_active"]),
+            "active": int(row["version"]) == active_version,
             "aliases": json.loads(row["aliases_json"]),
+            "config": config_for_version_row(row),
             "created_by": row["created_by"],
             "reason": row["change_reason"],
             "created_at": row["created_at"],
@@ -483,24 +490,49 @@ def apply_override(database_path: Path, submission_id: str, payload: OverrideReq
         submission = connection.execute("SELECT id, status FROM submissions WHERE id = ?", (submission_id,)).fetchone()
         if not submission:
             raise KeyError(submission_id)
-        aop_version: int | None = None
+        aop_proposal_id: str | None = None
         if payload.save_alias_to_aop:
-            active = connection.execute("SELECT * FROM aop_versions WHERE is_active = 1").fetchone()
-            aliases = json.loads(active["aliases_json"]) if active else {"legal_names": [], "bank_holders": []}
-            aliases.setdefault("legal_names", [])
-            aliases.setdefault("bank_holders", [])
-            if payload.alias_legal_name and payload.alias_legal_name not in aliases["legal_names"]:
-                aliases["legal_names"].append(payload.alias_legal_name)
-            if payload.alias_bank_holder and payload.alias_bank_holder not in aliases["bank_holders"]:
-                aliases["bank_holders"].append(payload.alias_bank_holder)
-            aop_version = int(connection.execute("SELECT COALESCE(MAX(version), 0) + 1 FROM aop_versions").fetchone()[0])
-            connection.execute("UPDATE aop_versions SET is_active = 0 WHERE is_active = 1")
+            base_version, current_config = active_aop_config(connection)
+            patch = [
+                {
+                    "op": "add_verified_alias",
+                    "legal_name": payload.alias_legal_name,
+                    "bank_holder_alias": payload.alias_bank_holder or "",
+                    "scope_note": f"Verified by {payload.reviewer_name}: {payload.reason}"[:500],
+                    "source_submission_id": submission_id,
+                }
+            ]
+            proposed_config, diffs = apply_patch(current_config, patch)
+            aop_proposal_id = new_proposal_id()
+            dry_run_report = run_regression_dry_run(database_path, proposed_config)
             connection.execute(
                 """
-                INSERT INTO aop_versions(version, is_active, aliases_json, created_by, change_reason, created_at)
-                VALUES (?, 1, ?, ?, ?, ?)
+                INSERT INTO aop_proposals(
+                    id, base_version, source_submission_id, reviewer_name, override_note, proposed_patch_json,
+                    proposed_config_json, diff_summary, ai_rationale, unsupported_reason, dry_run_report_json,
+                    status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 'DRAFT', ?)
                 """,
-                (aop_version, json.dumps(aliases, sort_keys=True), payload.reviewer_name, payload.reason, now),
+                (
+                    aop_proposal_id,
+                    base_version,
+                    submission_id,
+                    payload.reviewer_name,
+                    payload.reason,
+                    json.dumps(patch, sort_keys=True),
+                    json.dumps(proposed_config, sort_keys=True),
+                    proposal_diff_summary(diffs),
+                    "Created from a reviewer-confirmed alias override; explicit merge is required before activation.",
+                    json.dumps(dry_run_report, sort_keys=True),
+                    now,
+                ),
+            )
+            append_audit_event(
+                connection,
+                submission_id,
+                "AOP_PROPOSAL_CREATED",
+                {"proposal_id": aop_proposal_id, "base_version": base_version, "diff_summary": proposal_diff_summary(diffs)},
+                payload.reviewer_name,
             )
         connection.execute(
             """
@@ -519,7 +551,7 @@ def apply_override(database_path: Path, submission_id: str, payload: OverrideReq
                 "reviewer_name": payload.reviewer_name,
                 "reason": payload.reason,
                 "save_alias_to_aop": payload.save_alias_to_aop,
-                "aop_version": aop_version,
+                "aop_proposal_id": aop_proposal_id,
             },
             payload.reviewer_name,
         )
@@ -527,6 +559,7 @@ def apply_override(database_path: Path, submission_id: str, payload: OverrideReq
         "submission_id": submission_id,
         "decision": payload.decision,
         "decision_source": "human_override",
-        "aop_version": aop_version,
+        "aop_version": None,
+        "aop_proposal_id": aop_proposal_id,
         "updated_at": now,
     }

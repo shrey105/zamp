@@ -202,3 +202,58 @@ def test_declared_state_is_compared_to_gstin_state_mapping() -> None:
         {"legal_names": [], "bank_holders": []},
     )
     assert next(check for check in mismatch if check["code"] == "gstin_declared_state_1")["status"] == "fail"
+
+
+def test_aop_policy_snapshot_controls_document_and_threshold_checks() -> None:
+    fixture = demo_fixtures()[0]
+    documents = [
+        {
+            "id": f"{slot}-{index}",
+            "slot": slot,
+            "classification": slot,
+            "stage2": {**item},
+        }
+        for slot, items in fixture["documents"].items()
+        for index, item in enumerate(items)
+    ]
+    bank = next(document for document in documents if document["slot"] == "bank_certificate")
+    bank["stage2"]["extracted_fields"]["issue_date"] = "2020-01-01"
+    bank["stage2"]["extracted_fields"]["legal_name"] = fixture["metadata"]["legal_name"]
+    bank["stage2"]["extracted_fields"]["bank_holder"] = "Different Trade Account"
+    gst = next(document for document in documents if document["slot"] == "gst_cert")
+    gst["stage2"]["retry_count"] = 2
+
+    base_config = {
+        "aliases": {"legal_names": [], "bank_holders": []},
+        "max_bank_letter_age_days": 90,
+        "require_msme_pair_when_declared": False,
+        "allow_trade_name_on_bank_letter": False,
+        "require_counterparty_signature": False,
+        "require_company_stamp_on_cbre_form": False,
+        "gstin_retry_budget": 1,
+        "near_dup_name_threshold": 0.75,
+    }
+    checks = evaluate_rule_matrix(
+        {**fixture["metadata"], "is_msme": True},
+        documents,
+        [{"metadata": {"legal_name": "Aster Facilities Private Limitef"}}],
+        base_config,
+    )
+    check_by_code = {check["code"]: check for check in checks}
+    assert check_by_code["required_documents"]["status"] == "pass"
+    assert check_by_code["bank_letter_age_bank_certificate-0"]["status"] == "fail"
+    assert "signed_agreement_signature_present" not in check_by_code
+    assert "cbre_vendor_form_stamp_present" not in check_by_code
+    assert check_by_code["gstin_retry_budget"]["status"] == "fail"
+    assert check_by_code["near_duplicate_vendor_name"]["status"] == "review"
+    assert check_by_code["bank_holder_match"]["status"] == "fail"
+
+    trade_name_checks = evaluate_rule_matrix(
+        fixture["metadata"],
+        documents,
+        [],
+        {**base_config, "allow_trade_name_on_bank_letter": True, "gstin_retry_budget": 2},
+    )
+    trade_by_code = {check["code"]: check for check in trade_name_checks}
+    assert trade_by_code["bank_holder_match"]["status"] == "pass"
+    assert trade_by_code["gstin_retry_budget"]["status"] == "pass"

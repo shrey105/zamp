@@ -186,9 +186,22 @@ def test_submission_multipart_listing_details_preview_parent_override_and_aop() 
             assert isinstance(override.json()["checks"], list)
             assert isinstance(override.json()["audit"], list)
             aop = client.get("/api/aop").json()
-            assert aop["active"]["version"] == 2
-            assert "Aster Example Updated" in aop["active"]["aliases"]["legal_names"]
+            assert aop["active"]["version"] == 1
+            assert "Aster Example Updated" not in aop["active"]["aliases"]["legal_names"]
+            proposal_id = override.json()["aop_proposal_id"]
+            proposal = client.get("/api/aop/proposals?status=DRAFT").json()[0]
+            assert proposal["id"] == proposal_id
+            assert proposal["status"] == "DRAFT"
+            assert "Aster Example Updated" in proposal["proposed_config"]["aliases"]["legal_names"]
             assert client.get(f"/api/submissions/{child.json()['id']}").json()["audit"][-1]["event_type"] == "review_override"
+
+            merged = client.post(
+                f"/api/aop/proposals/{proposal_id}/merge",
+                json={"reviewer_name": "AOP Reviewer"},
+            )
+            assert merged.status_code == 200, merged.text
+            assert client.get("/api/aop").json()["active"]["version"] == 2
+            assert "Aster Example Updated" in client.get("/api/aop").json()["active"]["aliases"]["legal_names"]
 
             with connect(settings.database_path) as connection:
                 try:

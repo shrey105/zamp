@@ -12,14 +12,33 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 from .config import Settings
 from .db import connect, initialize_database
 from .models import OverrideRequest
+from .aop_service import (
+    active_aop_config,
+    apply_patch,
+    new_proposal_id,
+    propose_patch_from_note,
+    proposal_diff_summary,
+    proposal_record,
+    run_regression_dry_run,
+    utc_now as aop_utc_now,
+)
 from .pipeline import (
     MissingParentDocument,
     MissingParentSubmission,
     apply_override,
+    append_audit_event,
     create_submission,
     get_aop,
     seed_demo,
 )
+from .resubmit_service import (
+    ResubmitTokenError,
+    create_resubmit_link,
+    get_resubmit_info,
+    get_submission_diff,
+    process_resubmission,
+)
+from .schemas import DiscardAopProposalRequest, MergeAopProposalRequest, ProposeAopRequest, ResubmitLinkRequest
 from .security import UploadTooLarge, UnsafeUpload, inspect_and_sanitize, read_upload_bytes
 from .validators import DOC_TYPES, SUPPORTED_DOCUMENT_TYPES
 
@@ -222,9 +241,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "SELECT id, status, created_at, updated_at FROM submissions WHERE parent_submission_id = ? ORDER BY created_at",
                 (submission_id,),
             ).fetchall()
+            active_resubmit = connection.execute(
+                """
+                SELECT token, expires_at, required_slots_json, slot_reasons_json
+                FROM resubmit_tokens WHERE submission_id = ? AND status = 'ACTIVE' AND expires_at > ?
+                ORDER BY created_at DESC LIMIT 1
+                """,
+                (submission_id, aop_utc_now()),
+            ).fetchone()
         return {
             "id": submission["id"],
             "parent_submission_id": submission["parent_submission_id"],
+            "aop_version": submission["aop_version"],
+            "child_submission_ids": [row["id"] for row in children],
+            "active_resubmit_link": (
+                {
+                    "token": active_resubmit["token"],
+                    "url": f"/resubmit/{active_resubmit['token']}",
+                    "expires_at": active_resubmit["expires_at"],
+                    "required_slots": json.loads(active_resubmit["required_slots_json"]),
+                    "slot_reasons": json.loads(active_resubmit["slot_reasons_json"]),
+                }
+                if active_resubmit
+                else None
+            ),
             "status": submission["status"],
             "decision_source": submission["decision_source"],
             "metadata": json.loads(submission["metadata_json"]),
@@ -305,8 +345,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @application.post("/api/submissions/{submission_id}/override")
     def override_submission(submission_id: str, payload: OverrideRequest) -> dict[str, Any]:
         try:
-            apply_override(config.database_path, submission_id, payload)
-            return get_submission(submission_id)
+            override_result = apply_override(config.database_path, submission_id, payload)
+            submission = get_submission(submission_id)
+            if override_result["aop_proposal_id"]:
+                submission["aop_proposal_id"] = override_result["aop_proposal_id"]
+            return submission
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Submission not found") from exc
         except ValueError as exc:
@@ -315,6 +358,293 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @application.get("/api/aop")
     def aop() -> dict[str, Any]:
         return get_aop(config.database_path)
+
+    @application.post("/api/aop/propose", status_code=201)
+    async def propose_aop(payload: ProposeAopRequest) -> dict[str, Any]:
+        with connect(config.database_path) as connection:
+            base_version, active_config = active_aop_config(connection)
+            source_context = None
+            if payload.source_submission_id:
+                source = connection.execute(
+                    "SELECT id, metadata_json, rule_matrix_json FROM submissions WHERE id = ?",
+                    (payload.source_submission_id,),
+                ).fetchone()
+                if not source:
+                    raise HTTPException(status_code=404, detail="Source submission not found")
+                documents = connection.execute(
+                    "SELECT id, slot, classification, stage2_json FROM documents WHERE submission_id = ?",
+                    (payload.source_submission_id,),
+                ).fetchall()
+                source_context = {
+                    "submission_id": source["id"],
+                    "metadata": json.loads(source["metadata_json"]),
+                    "checks": [
+                        check
+                        for check in json.loads(source["rule_matrix_json"] or "[]")
+                        if isinstance(check, dict) and check.get("status") in {"review", "fail"}
+                    ],
+                    "documents": [
+                        {
+                            "id": row["id"],
+                            "slot": row["slot"],
+                            "classification": row["classification"],
+                            "stage2": json.loads(row["stage2_json"]),
+                        }
+                        for row in documents
+                    ],
+                }
+        try:
+            draft = await propose_patch_from_note(
+                payload.override_note,
+                active_config,
+                source_context,
+                mock_mode=config.mock_mode or not config.gemini_review_enabled,
+                api_key=config.gemini_api_key,
+                model_name=config.gemini_model,
+            )
+            proposed_config, diffs = apply_patch(active_config, draft["ops"])
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        diff_summary = proposal_diff_summary(diffs)
+        if not diffs and draft.get("diff_summary"):
+            diff_summary = str(draft["diff_summary"])
+        report = run_regression_dry_run(config.database_path, proposed_config)
+        proposal_id = new_proposal_id()
+        created_at = aop_utc_now()
+        with connect(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                """
+                INSERT INTO aop_proposals(
+                    id, base_version, source_submission_id, reviewer_name, override_note, proposed_patch_json,
+                    proposed_config_json, diff_summary, ai_rationale, unsupported_reason, dry_run_report_json,
+                    status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'DRAFT', ?)
+                """,
+                (
+                    proposal_id,
+                    base_version,
+                    payload.source_submission_id,
+                    payload.reviewer_name,
+                    payload.override_note,
+                    json.dumps(draft["ops"], sort_keys=True),
+                    json.dumps(proposed_config, sort_keys=True),
+                    diff_summary,
+                    draft["rationale"],
+                    draft["unsupported_reason"],
+                    json.dumps(report, sort_keys=True),
+                    created_at,
+                ),
+            )
+            if payload.source_submission_id:
+                append_audit_event(
+                    connection,
+                    payload.source_submission_id,
+                    "AOP_PROPOSAL_CREATED",
+                    {"proposal_id": proposal_id, "base_version": base_version, "diff_summary": diff_summary},
+                    payload.reviewer_name,
+                )
+            row = connection.execute("SELECT * FROM aop_proposals WHERE id = ?", (proposal_id,)).fetchone()
+        return proposal_record(row)
+
+    @application.get("/api/aop/proposals")
+    def list_aop_proposals(status: str | None = None) -> list[dict[str, Any]]:
+        with connect(config.database_path) as connection:
+            if status:
+                normalized = status.strip().upper()
+                if normalized not in {"DRAFT", "MERGED", "DISCARDED"}:
+                    raise HTTPException(status_code=422, detail="status must be DRAFT, MERGED, or DISCARDED")
+                rows = connection.execute(
+                    "SELECT * FROM aop_proposals WHERE status = ? ORDER BY created_at DESC, id DESC",
+                    (normalized,),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT * FROM aop_proposals ORDER BY created_at DESC, id DESC"
+                ).fetchall()
+        return [proposal_record(row) for row in rows]
+
+    @application.post("/api/aop/proposals/{proposal_id}/dry-run")
+    def refresh_aop_dry_run(proposal_id: str) -> dict[str, Any]:
+        with connect(config.database_path) as connection:
+            row = connection.execute("SELECT * FROM aop_proposals WHERE id = ?", (proposal_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="AOP proposal not found")
+        report = run_regression_dry_run(config.database_path, json.loads(row["proposed_config_json"]))
+        with connect(config.database_path) as connection:
+            connection.execute(
+                "UPDATE aop_proposals SET dry_run_report_json = ? WHERE id = ?",
+                (json.dumps(report, sort_keys=True), proposal_id),
+            )
+            updated = connection.execute("SELECT * FROM aop_proposals WHERE id = ?", (proposal_id,)).fetchone()
+        return proposal_record(updated)
+
+    @application.post("/api/aop/proposals/{proposal_id}/merge")
+    def merge_aop_proposal(proposal_id: str, payload: MergeAopProposalRequest) -> dict[str, Any]:
+        now = aop_utc_now()
+        with connect(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            proposal = connection.execute("SELECT * FROM aop_proposals WHERE id = ?", (proposal_id,)).fetchone()
+            if not proposal:
+                raise HTTPException(status_code=404, detail="AOP proposal not found")
+            active_version, _ = active_aop_config(connection)
+            if int(proposal["base_version"]) != active_version:
+                raise HTTPException(status_code=409, detail="AOP changed since this proposal was drafted; refresh or redraft it")
+            if proposal["status"] != "DRAFT":
+                raise HTTPException(status_code=409, detail="Only DRAFT AOP proposals can be merged")
+            if proposal["unsupported_reason"]:
+                raise HTTPException(status_code=400, detail="Unsupported proposals cannot be merged")
+            if not json.loads(proposal["proposed_patch_json"]):
+                raise HTTPException(status_code=400, detail="There are no supported patch operations to merge")
+            report = run_regression_dry_run(
+                config.database_path,
+                json.loads(proposal["proposed_config_json"]),
+            )
+            connection.execute(
+                "UPDATE aop_proposals SET dry_run_report_json = ? WHERE id = ?",
+                (json.dumps(report, sort_keys=True), proposal_id),
+            )
+            if int(report.get("regression_count", 0)) > 0 and not payload.acknowledge_regressions:
+                connection.commit()
+                raise HTTPException(status_code=400, detail="Acknowledge the regression risks before merging this proposal")
+            proposed = json.loads(proposal["proposed_config_json"])
+            aliases = proposed.get("aliases") or {"legal_names": [], "bank_holders": []}
+            merged_version = int(connection.execute("SELECT COALESCE(MAX(version), 0) + 1 FROM aop_versions").fetchone()[0])
+            connection.execute(
+                """
+                INSERT INTO aop_versions(
+                    version, is_active, aliases_json, config_json, created_by, change_reason, created_at
+                ) VALUES (?, 1, ?, ?, ?, ?, ?)
+                """,
+                (
+                    merged_version,
+                    json.dumps(aliases, sort_keys=True),
+                    json.dumps(proposed, sort_keys=True),
+                    payload.reviewer_name,
+                    proposal["override_note"],
+                    now,
+                ),
+            )
+            connection.execute(
+                "UPDATE aop_proposals SET status = 'MERGED', merged_version = ?, decided_at = ? WHERE id = ?",
+                (merged_version, now, proposal_id),
+            )
+            append_audit_event(
+                connection,
+                proposal["source_submission_id"],
+                "AOP_PROPOSAL_MERGED",
+                {"proposal_id": proposal_id, "merged_version": merged_version, "reviewer_name": payload.reviewer_name},
+                payload.reviewer_name,
+            )
+            updated = connection.execute("SELECT * FROM aop_proposals WHERE id = ?", (proposal_id,)).fetchone()
+        return proposal_record(updated)
+
+    @application.post("/api/aop/proposals/{proposal_id}/discard")
+    def discard_aop_proposal(proposal_id: str, payload: DiscardAopProposalRequest) -> dict[str, Any]:
+        now = aop_utc_now()
+        with connect(config.database_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            proposal = connection.execute("SELECT * FROM aop_proposals WHERE id = ?", (proposal_id,)).fetchone()
+            if not proposal:
+                raise HTTPException(status_code=404, detail="AOP proposal not found")
+            if proposal["status"] != "DRAFT":
+                raise HTTPException(status_code=409, detail="Only DRAFT AOP proposals can be discarded")
+            connection.execute(
+                "UPDATE aop_proposals SET status = 'DISCARDED', decided_at = ? WHERE id = ?",
+                (now, proposal_id),
+            )
+            append_audit_event(
+                connection,
+                proposal["source_submission_id"],
+                "AOP_PROPOSAL_DISCARDED",
+                {"proposal_id": proposal_id, "reason": payload.reason or "", "reviewer_name": payload.reviewer_name},
+                payload.reviewer_name,
+            )
+            updated = connection.execute("SELECT * FROM aop_proposals WHERE id = ?", (proposal_id,)).fetchone()
+        return proposal_record(updated)
+
+    @application.post("/api/submissions/{submission_id}/resubmit-link")
+    def create_scoped_resubmit_link(submission_id: str, payload: ResubmitLinkRequest) -> dict[str, Any]:
+        try:
+            return create_resubmit_link(
+                config.database_path,
+                submission_id,
+                payload.reviewer_name,
+                payload.expires_in_days,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Submission not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @application.get("/api/resubmit/{token}")
+    def resubmit_details(token: str) -> dict[str, Any]:
+        try:
+            return get_resubmit_info(config.database_path, token)
+        except ResubmitTokenError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    @application.post("/api/resubmit/{token}")
+    async def receive_resubmission(token: str, request: Request) -> dict[str, Any]:
+        try:
+            form = await request.form(max_files=32, max_fields=32, max_part_size=64 * 1024)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="Could not parse multipart form data") from exc
+        uploads: dict[str, list[dict[str, Any]]] = {}
+        try:
+            unexpected = set(form.keys()) - set(SUPPORTED_DOCUMENT_TYPES)
+            if unexpected:
+                raise HTTPException(status_code=422, detail=f"Unsupported multipart fields: {', '.join(sorted(unexpected))}")
+            for slot in SUPPORTED_DOCUMENT_TYPES:
+                values = form.getlist(slot)
+                if slot != "gst_cert" and len(values) > 1:
+                    raise HTTPException(status_code=422, detail="Only gst_cert accepts multiple files")
+                for upload in values:
+                    if not isinstance(upload, StarletteUploadFile):
+                        raise HTTPException(status_code=422, detail=f"{slot} must contain uploaded files")
+                    try:
+                        content = read_upload_bytes(upload, config.max_upload_bytes)
+                        safe_file = inspect_and_sanitize(
+                            upload.filename or "",
+                            content,
+                            max_bytes=config.max_upload_bytes,
+                            max_pdf_pages=config.max_pdf_pages,
+                            max_image_pixels=config.max_image_pixels,
+                        )
+                        uploads.setdefault(slot, []).append(
+                            {
+                                "slot": slot,
+                                "original_filename": upload.filename or "upload",
+                                "media_type": safe_file.media_type,
+                                "content": safe_file.content,
+                            }
+                        )
+                    finally:
+                        await upload.close()
+            try:
+                return await process_resubmission(
+                    config.database_path,
+                    config.upload_dir,
+                    token,
+                    uploads,
+                    mock_mode=config.mock_mode,
+                    gemini_review_enabled=config.gemini_review_enabled,
+                    api_key=config.gemini_api_key,
+                    model_name=config.gemini_model,
+                )
+            except ResubmitTokenError as exc:
+                raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+        finally:
+            await form.close()
+
+    @application.get("/api/submissions/{submission_id}/diff")
+    def submission_diff(submission_id: str) -> dict[str, Any]:
+        try:
+            return get_submission_diff(config.database_path, submission_id)
+        except KeyError as exc:
+            if str(exc).strip("'") == submission_id:
+                raise HTTPException(status_code=404, detail="Submission not found") from exc
+            raise HTTPException(status_code=404, detail="Submission has no parent resubmission") from exc
 
     return application
 
