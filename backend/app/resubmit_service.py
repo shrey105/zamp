@@ -16,6 +16,7 @@ from .extraction_service import extract_with_retries
 from .security import safe_original_filename
 from .run_events import RunEvents
 from .pipeline import _other_submissions, append_audit_event, normalize_metadata
+from .declarations import extraction_unavailable, resolve_vendor_declarations
 from .validators import ALWAYS_REQUIRED_SLOTS, DOC_TYPES, evaluate_rule_matrix, route_decision
 
 
@@ -129,7 +130,7 @@ def derive_flagged_slots(database_path: Path, submission_id: str) -> tuple[list[
                     label = next((item["name"] for item in DOC_TYPES if item["id"] == slot), slot)
                     flag(slot, f"Upload the missing required {label}.")
             continue
-        if code in {"ifsc_format", "account_number_format", "bank_holder_match"}:
+        if code in {"ifsc_format", "account_number_format", "bank_holder_match"} and evidence.get("slot") != "cbre_vendor_form":
             for bank_slot in ("bank_certificate", "cancelled_cheque"):
                 flag(bank_slot, str(check.get("message") or "Bank details require correction."))
             continue
@@ -471,11 +472,12 @@ async def process_resubmission(
                 }
                 for item in new_documents
             ]
+            metadata = resolve_vendor_declarations(metadata, documents_for_rules)
             others, hashes = _other_submissions(connection, child_id)
             aop_version, aop_config = active_aop_config(connection)
             checks = evaluate_rule_matrix(metadata, documents_for_rules, others, aop_config, hashes)
             for item in documents_for_rules:
-                if item["stage2"].get("needs_human_review"):
+                if item["stage2"].get("needs_human_review") and not extraction_unavailable(item, strict=metadata.get("declaration_source") == "vendor_form"):
                     checks.append(
                         {
                             "code": f"stage2_review_{item['id']}",
@@ -513,10 +515,10 @@ async def process_resubmission(
             }
             connection.execute(
                 """
-                UPDATE submissions SET status = ?, rule_matrix_json = ?, stage2_summary_json = ?, aop_version = ?, updated_at = ?
+                UPDATE submissions SET status = ?, metadata_json = ?, rule_matrix_json = ?, stage2_summary_json = ?, aop_version = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (status, json.dumps(checks), json.dumps(summary), aop_version, now, child_id),
+                (status, json.dumps(metadata, sort_keys=True), json.dumps(checks), json.dumps(summary), aop_version, now, child_id),
             )
             run_id = str(uuid.uuid4())
             connection.executemany(

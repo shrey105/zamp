@@ -9,7 +9,7 @@ import { Link, NavLink, Route, Routes, useLocation, useNavigate, useParams, useS
 import {
   ApiError, api, defaultDocumentTypes, humanize, statusTone, type AuditEntry,
   type AopProposal, type AopResponse, type CheckResult, type DocumentType, type ResubmitInfo, type ResubmitLink, type ResubmitResult,
-  type Submission, type SubmissionDiff, type SubmissionDocument, type SubmissionMetadata, type BulkSuggestion,
+  type Submission, type SubmissionDiff, type SubmissionDocument, type SubmissionMetadata, type BulkSuggestion, type GeminiHealth,
 } from "./api";
 
 function getId(value: Submission): string {
@@ -247,6 +247,15 @@ function SubmissionForm() {
   const [types, setTypes] = useState<DocumentType[]>(defaultDocumentTypes);
   const [typesError, setTypesError] = useState("");
   const [vendorName, setVendorName] = useState("");
+  const [useVendorForm, setUseVendorForm] = useState(!resubmitId);
+  const [geminiHealth, setGeminiHealth] = useState<GeminiHealth | null>(null);
+  const [testingGemini, setTestingGemini] = useState(false);
+  const testGemini = async () => {
+    setTestingGemini(true); setGeminiHealth(null);
+    try { setGeminiHealth(await api.checkGemini()); }
+    catch (err) { setGeminiHealth({ ok: false, model: "", message: (err as Error).message }); }
+    finally { setTestingGemini(false); }
+  };
   const [email, setEmail] = useState("");
   const [stateDeclared, setStateDeclared] = useState("");
   const [declaredMsme, setDeclaredMsme] = useState(false);
@@ -304,10 +313,11 @@ function SubmissionForm() {
       else if (typeof metadataValue === "string") {
         try { metadata = JSON.parse(metadataValue) as Record<string, unknown>; } catch { metadata = undefined; }
       }
+      setUseVendorForm(metadata?.declaration_source === "vendor_form");
       setVendorName(String(result.legal_name_declared ?? metadata?.legal_name_declared ?? result.vendor_name ?? result.company_name ?? ""));
       setEmail(String(result.contact_email ?? metadata?.contact_email ?? result.vendor_email ?? result.email ?? ""));
       setStateDeclared(String(result.state_declared ?? metadata?.state_declared ?? ""));
-      setDeclaredMsme(Boolean(result.declared_msme ?? metadata?.declared_msme));
+      setDeclaredMsme(Boolean(result.declared_msme ?? metadata?.declared_msme ?? metadata?.is_msme));
       setExisting(getDocuments(result));
     }).catch((err) => alive && setError((err as Error).message)).finally(() => alive && setLoading(false));
     return () => { alive = false; };
@@ -325,10 +335,9 @@ function SubmissionForm() {
     if (missing.length && !allowIncomplete) { setError(`Please attach required documents: ${missing.map((d) => d.name).join(", ")}.`); return; }
     const data = new FormData();
     const metadata: SubmissionMetadata = {
-      legal_name_declared: vendorName.trim(),
-      contact_email: email.trim(),
-      state_declared: stateDeclared,
-      declared_msme: declaredMsme,
+      declaration_source: useVendorForm ? "vendor_form" : "manual",
+      ...(!useVendorForm ? { legal_name_declared: vendorName.trim(), state_declared: stateDeclared.trim(), declared_msme: declaredMsme } : {}),
+      ...(email.trim() ? { contact_email: email.trim() } : {}),
       ...(resubmitId ? { parent_submission_id: resubmitId } : {}),
     };
     data.append("metadata_json", JSON.stringify(metadata));
@@ -347,13 +356,21 @@ function SubmissionForm() {
   if (loading) return <Loading label="Loading submission details…" />;
   return <>
     <div className="back-row"><button className="back-button" onClick={() => navigate(-1)}><ArrowLeft size={16} />Back</button></div>
-    <PageHeading eyebrow={resubmitId ? "SUBMISSION · RESUBMIT" : "NEW VENDOR · SUBMISSION"} title={resubmitId ? "Update vendor documents" : "Start a verification run"} description={resubmitId ? "Replace or add requested files, then send the submission back for checks." : "Add vendor details and the required documents to begin onboarding verification."} />
+    <PageHeading eyebrow={resubmitId ? "SUBMISSION · RESUBMIT" : "NEW VENDOR · SUBMISSION"} title={resubmitId ? "Update vendor documents" : "Start a verification run"} description={resubmitId ? "Replace or add requested files, then send the submission back for checks." : "Upload the completed vendor form and supporting documents to begin onboarding verification."} />
     {error && <ErrorNotice message={error} />}
     {typeWarning && <div className="notice notice-warn"><CircleHelp size={17} />{typesError}</div>}
     <form className="form-layout" onSubmit={(e) => void submit(e)}>
       <div className="form-main">
-        <section className="panel form-panel"><div className="form-section-heading"><span className="section-icon"><Building2 size={17} /></span><div><h2>Vendor details</h2><p>Use the registered company name and contact email.</p></div></div>
-          <div className="input-grid"><label className="field"><span>Legal name declared <i>*</i></span><input required value={vendorName} onChange={(e) => setVendorName(e.target.value)} placeholder="e.g. Acme Services Pvt Ltd" /></label><label className="field"><span>Contact email <i>*</i></span><input type="email" required value={email} onChange={(e) => setEmail(e.target.value)} placeholder="name@company.com" /></label><label className="field"><span>State declared <i>*</i></span><input required value={stateDeclared} onChange={(e) => setStateDeclared(e.target.value)} placeholder="e.g. Maharashtra" /></label><label className="field field-check"><input type="checkbox" checked={declaredMsme} onChange={(e) => setDeclaredMsme(e.target.checked)} /><span>Vendor declares MSME registration</span></label></div>
+        <section className="panel form-panel"><div className="form-section-heading"><span className="section-icon"><Building2 size={17} /></span><div><h2>Vendor details</h2><p>Use the completed vendor form as the source of declared information.</p></div></div>
+          <label className="field field-check"><input type="checkbox" checked={useVendorForm} disabled={Boolean(resubmitId)} onChange={e => setUseVendorForm(e.target.checked)} /><span>Extract vendor declarations from the uploaded form (recommended)</span></label>
+          <div className="input-grid">
+            {!useVendorForm && <label className="field"><span>Legal name declared <i>*</i></span><input required value={vendorName} onChange={e => setVendorName(e.target.value)} placeholder="e.g. Acme Services Pvt Ltd" /></label>}
+            <label className="field"><span>Contact email (optional)</span><input type="email" value={email} onChange={e => setEmail(e.target.value)} placeholder="name@company.com" /></label>
+            {!useVendorForm && <><label className="field"><span>State declared <i>*</i></span><input required value={stateDeclared} onChange={e => setStateDeclared(e.target.value)} placeholder="e.g. Maharashtra" /></label><label className="field field-check"><input type="checkbox" checked={declaredMsme} onChange={e => setDeclaredMsme(e.target.checked)} /><span>Vendor declares MSME registration</span></label></>}
+          </div>
+          {useVendorForm && <p className="muted-copy">PAN, GSTIN, CIN, bank information, state and MSME declaration are read from the completed form and independently checked against the supporting documents. Include both MSME documents if applicable.</p>}
+          <div className="form-submit-row"><span>Check the configured model before uploading.</span><button type="button" className="button button-secondary" disabled={testingGemini} onClick={() => void testGemini()}>{testingGemini && <LoaderCircle className="spin" size={15} />}{testingGemini ? "Testing…" : "Test Gemini"}</button></div>
+          {geminiHealth && <div role="status" className={geminiHealth.ok ? "notice notice-success" : "notice notice-warn"}>{geminiHealth.model && <b>{geminiHealth.model}: </b>}{geminiHealth.message}{geminiHealth.error_code && <small> ({geminiHealth.error_code})</small>}</div>}
         </section>
         <section className="panel form-panel"><div className="form-section-heading"><span className="section-icon"><Upload size={17} /></span><div><h2>Documents</h2><p>PDF, JPG or PNG · You can upload multiple files where specified.</p></div><span className="form-count">{completeCount}/{requiredCount} required</span></div>
           {!resubmitId && <div className="bulk-ingestion">
@@ -570,6 +587,7 @@ function RunView() {
     {!submission ? <Empty title="Submission unavailable" body="The requested verification run could not be loaded." action={<Link to="/history" className="button button-secondary">Back to history</Link>} /> : <>
       <div className="run-heading"><div><div className="eyebrow">LIVE VERIFICATION RUN</div><h1>{getName(submission)}</h1><p><span className="mono">#{getId(submission) || id}</span><span className="dot-separator">·</span>Started {dateLabel(String(submission.created_at ?? ""))}</p></div><div className="run-heading-actions"><Badge value={submission.status} /><button className="button button-secondary" onClick={() => setOverrideOpen(true)} disabled={submission.status === "processing" || (submission.run_events ?? []).some(event => event.status === "running")}><ArrowDownUp size={15} />Reviewer decision</button>{submission.status !== "processing" && <Link className="button button-secondary" to={`/submit/${encodeURIComponent(id)}`}><RefreshCw size={15} />Resubmit internally</Link>}</div></div>
       {aopDraftId && <div className="notice notice-success"><CheckCircle2 size={16} />Verified aliases were saved as a DRAFT AOP proposal. The active policy is unchanged until the proposal is merged. <Link to={`/aop#${encodeURIComponent(aopDraftId)}`}>Review proposal <ArrowRight size={13} /></Link></div>}
+      {metadata.declaration_source === "vendor_form" && <section className="panel form-panel"><div className="panel-heading"><div><h2>Vendor form declarations</h2><p>Read from the completed form, not copied from supporting evidence.</p></div></div><details className="extraction-detail"><summary>View extracted declarations and provenance</summary><pre>{JSON.stringify(Object.fromEntries(Object.entries(metadata).filter(([key]) => ["legal_name", "pan", "gstins", "cin", "ifsc", "account_number", "bank_holder", "state_declared", "is_msme", "udyam_number", "entity_type", "declaration_provenance"].includes(key))), null, 2)}</pre></details></section>}
       <section className="panel live-stages">
         <div className="panel-heading"><div><h2>Execution timeline</h2><p>Committed backend events · refreshed every second</p></div><Badge value={submission.status} /></div>
         {(submission.run_events ?? []).length ? <div className="stage-list">{submission.run_events!.map(event => <div className="stage-row" key={event.id}><span className={`check-status ${statusTone(event.status)}`}>{event.status === "running" ? <LoaderCircle size={16} className="spin" /> : event.status === "failed" ? <X size={16} /> : <Check size={16} />}</span><div><b>{humanize(event.stage)}</b><p>{event.message}</p><small>{dateLabel(event.started_at)}{event.duration_ms != null && ` · ${(event.duration_ms / 1000).toFixed(2)}s`}</small></div><Badge value={event.status} /></div>)}</div> : <p className="muted-copy">No live events recorded for this run.</p>}

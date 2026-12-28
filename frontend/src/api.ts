@@ -9,12 +9,15 @@ export interface DocumentType {
 }
 
 export interface SubmissionMetadata {
-  legal_name_declared: string;
-  contact_email: string;
-  state_declared: string;
-  declared_msme: boolean;
+  declaration_source?: "vendor_form" | "manual";
+  legal_name_declared?: string;
+  contact_email?: string;
+  state_declared?: string;
+  declared_msme?: boolean;
   parent_submission_id?: string;
 }
+
+export interface GeminiHealth { ok: boolean; model: string; message: string; error_code?: string; http_status?: number; }
 
 export type OverrideDecision = "APPROVED" | "REJECTED" | "PENDING_RESUBMIT";
 
@@ -799,6 +802,9 @@ export const api = {
   },
   async submissionDiff(id: string): Promise<SubmissionDiff> {
     return normalizeSubmissionDiff(await request<unknown>(`/submissions/${encodeURIComponent(id)}/diff`));
+  },
+  async checkGemini(): Promise<GeminiHealth> {
+    return request<GeminiHealth>("/health/gemini", { method: "POST" });
   },
   async classifyBulk(data: FormData, msme: boolean): Promise<BulkResult> {
     return request<BulkResult>(`/ingestion/classify?msme=${msme}`, { method: "POST", body: data });

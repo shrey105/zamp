@@ -34,6 +34,9 @@ async def extract_with_retries(extractor, item, *, gst_budget, events=None, **kw
     with stage("extraction", f"Classifying and extracting {slot}") as event:
         result = await read()
         event["message"] = f"{slot}: {result.get('source', 'unknown')} {'(cache hit)' if result.get('cached') else ''}; classification {result.get('classification', 'unknown')}"
+        if result.get("source") == "unavailable":
+            event["status"] = "failed"
+            event["message"] = f"{slot}: {result.get('error_code', 'unavailable')} — {result.get('message', 'Extraction unavailable')}"
     # Only Gemini is retried (not mock fixtures, unavailable config, or wrong document types).
     result = dict(result)
     retries = 0
@@ -78,6 +81,11 @@ async def extract_with_retries(extractor, item, *, gst_budget, events=None, **kw
                              "cached": bool(candidate.get("cached")), "source": candidate.get("source"), "enhanced_image": enhanced,
                              "readings": {key: (candidate.get("extracted_fields") or {}).get(key) for key in missing}})
             event["message"] = f"{slot}: recovered {', '.join(recovered) or 'no fields'}"
+            if candidate.get("source") == "unavailable":
+                event["status"] = "failed"
+                event["message"] = f"{slot}: {candidate.get('error_code', 'unavailable')} — {candidate.get('message', 'Extraction unavailable')}"
+                attempts[-1].update({k: candidate[k] for k in ("error_code", "http_status", "message") if k in candidate})
+                break
         missing = invalid_fields(slot, result)
     result.update(retry_count=retries, retry_attempts=attempts, unresolved_fields=list(missing))
     if attempts:

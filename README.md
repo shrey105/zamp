@@ -116,3 +116,19 @@ An in-process worker checks the outbox and outstanding active tokens every minut
 - The frontend uses `POST /api/submissions?live=true` and `POST /api/resubmit/{token}?live=true` for async processing. Existing synchronous clients retain their original API behavior.
 - SQLite stores `run_events`, `exception_reports`, and `vendor_messages`. The initial and scoped live jobs use FastAPI background tasks in one process, not a durable distributed queue. If the process restarts during a run, it marks the job interrupted and does not claim completion; upload again to retry. Keep one server worker for this MVP.
 - Live Gemini and SMTP need your own credentials. Tests exercise mocked model outputs, not real provider accuracy or mail delivery. Production use still requires authentication, access-controlled storage, malware scanning, consent, reliable queueing, and delivery reconciliation.
+
+### Testing live document ingestion
+
+1. In `backend/.env`, use `MOCK_MODE=false`, `ENABLE_GEMINI_REVIEW=true`, and a model enabled for your own API key (for example, `GEMINI_MODEL=gemini-3.1-flash-lite` if available).
+2. Restart the backend, open **New submission**, and click **Test Gemini**. This makes one real request using a generated blank PDF and the same structured-output extraction endpoint; it does not send vendor documents or expose the API key.
+3. Leave **Extract vendor declarations from the uploaded form** enabled and upload the completed CBRE vendor form and supporting files separately. The form is the independent source of declared details; supporting files are checked against it. The contact email is optional. In the result, expand **Vendor form declarations** and read the execution timeline.
+4. HTTP errors, incomplete responses, and malformed model output are reported explicitly; unavailable evidence produces reviewer attention rather than fabricated identifier mismatches. No model fallback or transport retry is performed. The existing bounded targeted field re-reading is retained. Document extraction still uses 400 output tokens; AOP drafting remains at 1200. The new prompt version ignores old extraction cache results, and uncertain/incomplete responses are not cached.
+
+For repeated local tests of the same synthetic vendor, choose a fresh isolated database and upload directory rather than deleting earlier records or disabling duplicate checks. For example, add these lines to `backend/.env` (replace any existing entries), then restart the backend:
+
+```dotenv
+DATABASE_PATH=backend/data/test-run-01.sqlite3
+UPLOAD_DIR=backend/uploads/test-run-01
+```
+
+Use a new suffix for another independent test. Remove these overrides to return to the normal database. Existing submissions are not reprocessed automatically.

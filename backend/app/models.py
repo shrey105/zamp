@@ -10,6 +10,7 @@ class SubmissionMetadata(BaseModel):
     model_config = ConfigDict(extra="allow", str_strip_whitespace=True)
 
     parent_submission_id: str | None = None
+    declaration_source: Literal["manual", "vendor_form"] | None = None
     legal_name: str | None = Field(default=None, max_length=200)
     company_name: str | None = Field(default=None, max_length=200)
     company_legal_name: str | None = Field(default=None, max_length=200)

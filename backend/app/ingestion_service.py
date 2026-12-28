@@ -22,6 +22,7 @@ async def classify_bulk(files, config, msme=False):
     suggestions = []
     used = set()
     for i, item in enumerate(files):
+        diagnostic = {}
         if config.mock_mode or not config.gemini_review_enabled:
             slot = filename_hint(item["original_filename"])
             source = "filename_hint"
@@ -35,13 +36,15 @@ async def classify_bulk(files, config, msme=False):
             slot = result.get("classification", "unknown")
             source = result.get("source", "unavailable")
             review = bool(result.get("needs_human_review", True))
+            if source == "unavailable":
+                diagnostic = {k: result[k] for k in ("error_code", "http_status", "message") if k in result}
         conflict = slot != "gst_cert" and slot in used
         assigned = slot != "unknown" and not conflict and (not review or source == "filename_hint")
         if assigned:
             used.add(slot)
         suggestions.append({"index": i, "filename": item["original_filename"], "suggested_slot": slot,
                             "assigned": assigned, "source": source, "needs_confirmation": True,
-                            "reason": "Conflicting slot; choose manually" if conflict else "Confirm suggested slot" if assigned else "Uncertain classification; choose manually"})
+                            "reason": diagnostic.get("message") or ("Conflicting slot; choose manually" if conflict else "Confirm suggested slot" if assigned else "Uncertain classification; choose manually"), **diagnostic})
     required = set(ALWAYS_REQUIRED_SLOTS)
     if msme or used & {"udyam_cert", "msmed_declaration"}:
         required.update({"udyam_cert", "msmed_declaration"})

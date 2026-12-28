@@ -48,6 +48,8 @@ from .security import UploadTooLarge, UnsafeUpload, inspect_and_sanitize, read_u
 from .validators import DOC_TYPES, SUPPORTED_DOCUMENT_TYPES
 from .automation_service import complete_automation, followup_worker
 from .ingestion_service import classify_bulk
+from .gemini import check_gemini
+from .pipeline import _demo_pdf
 from .run_events import RunEvents, now as event_now
 from .security import safe_original_filename
 
@@ -102,6 +104,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "mode": "mock" if config.mock_mode else "gemini",
             "database": db_status,
         }
+
+    @application.post("/api/health/gemini")
+    async def gemini_health() -> dict[str, Any]:
+        return await check_gemini(_demo_pdf("Gemini connectivity diagnostic"),
+                                  enabled=not config.mock_mode and config.gemini_review_enabled,
+                                  api_key=config.gemini_api_key, model_name=config.gemini_model)
 
     @application.get("/api/doc-types")
     def doc_types() -> list[dict[str, Any]]:

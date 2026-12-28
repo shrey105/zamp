@@ -7,6 +7,8 @@ from datetime import date, datetime, timezone
 from difflib import SequenceMatcher
 from typing import Any
 
+from .declarations import extraction_unavailable, resolve_vendor_declarations, usable_evidence
+
 
 DOC_TYPES = (
     {"id": "coi", "name": "Certificate of Incorporation", "multiple": False, "required": True},
@@ -213,34 +215,39 @@ def evaluate_rule_matrix(
         "gstin_retry_budget": 1,
     }
     thresholds.update({key: value for key, value in aop_config.items() if key in thresholds})
-    effective_metadata = dict(metadata)
-    if not _first_value(effective_metadata, "legal_name", "company_name", "company_legal_name", "vendor_name"):
-        effective_metadata["legal_name"] = _extracted_value(
-            documents, {"coi", "company_pan", "gst_cert", "cbre_vendor_form"}, "legal_name", "company_name"
-        )
-    if not _first_value(effective_metadata, "pan", "company_pan"):
-        effective_metadata["pan"] = _extracted_value(documents, {"company_pan"}, "pan")
-    if not _metadata_gstins(effective_metadata):
-        extracted_gstins = [
-            _first_value(_fields(document), "gstin", "gstin_number")
-            for document in documents
-            if document["slot"] == "gst_cert"
-        ]
-        effective_metadata["gstins"] = [value.upper() for value in extracted_gstins if value]
-    if not _first_value(effective_metadata, "cin", "cin_number"):
-        effective_metadata["cin"] = _extracted_value(documents, {"coi"}, "cin")
-    if not _first_value(effective_metadata, "udyam_number", "udyam_no"):
-        effective_metadata["udyam_number"] = _extracted_value(documents, {"udyam_cert"}, "udyam_number")
-    if not _first_value(effective_metadata, "ifsc", "ifsc_code"):
-        effective_metadata["ifsc"] = _extracted_value(documents, {"bank_certificate", "cancelled_cheque"}, "ifsc", "ifsc_code")
-    if not _first_value(effective_metadata, "account_number", "bank_account_number", "bank_account_no"):
-        effective_metadata["account_number"] = _extracted_value(
-            documents, {"bank_certificate", "cancelled_cheque"}, "account_number", "bank_account_number"
-        )
-    if not _first_value(effective_metadata, "bank_holder", "bank_account_holder", "account_holder_name", "account_holder"):
-        effective_metadata["bank_holder"] = _extracted_value(
-            documents, {"bank_certificate", "cancelled_cheque"}, "bank_holder", "account_holder"
-        )
+    strict_form = metadata.get("declaration_source") == "vendor_form"
+    unavailable_docs = [d for d in documents if extraction_unavailable(d, strict=strict_form)]
+    evidence_docs = [d for d in documents if not extraction_unavailable(d, strict=strict_form)
+                     and (not strict_form or usable_evidence(d))]
+    effective_metadata = resolve_vendor_declarations(metadata, documents)
+    if not strict_form:
+        if not _first_value(effective_metadata, "legal_name", "company_name", "company_legal_name", "vendor_name"):
+            effective_metadata["legal_name"] = _extracted_value(
+                evidence_docs, {"coi", "company_pan", "gst_cert", "cbre_vendor_form"}, "legal_name", "company_name"
+            )
+        if not _first_value(effective_metadata, "pan", "company_pan"):
+            effective_metadata["pan"] = _extracted_value(evidence_docs, {"company_pan"}, "pan")
+        if not _metadata_gstins(effective_metadata):
+            extracted_gstins = [
+                _first_value(_fields(document), "gstin", "gstin_number")
+                for document in evidence_docs
+                if document["slot"] == "gst_cert"
+            ]
+            effective_metadata["gstins"] = [value.upper() for value in extracted_gstins if value]
+        if not _first_value(effective_metadata, "cin", "cin_number"):
+            effective_metadata["cin"] = _extracted_value(evidence_docs, {"coi"}, "cin")
+        if not _first_value(effective_metadata, "udyam_number", "udyam_no"):
+            effective_metadata["udyam_number"] = _extracted_value(evidence_docs, {"udyam_cert"}, "udyam_number")
+        if not _first_value(effective_metadata, "ifsc", "ifsc_code"):
+            effective_metadata["ifsc"] = _extracted_value(evidence_docs, {"bank_certificate", "cancelled_cheque"}, "ifsc", "ifsc_code")
+        if not _first_value(effective_metadata, "account_number", "bank_account_number", "bank_account_no"):
+            effective_metadata["account_number"] = _extracted_value(
+                evidence_docs, {"bank_certificate", "cancelled_cheque"}, "account_number", "bank_account_number"
+            )
+        if not _first_value(effective_metadata, "bank_holder", "bank_account_holder", "account_holder_name", "account_holder"):
+            effective_metadata["bank_holder"] = _extracted_value(
+                evidence_docs, {"bank_certificate", "cancelled_cheque"}, "bank_holder", "account_holder"
+            )
 
     def add(code: str, result: str, severity: str, message: str, **evidence: Any) -> None:
         checks.append(
@@ -252,6 +259,30 @@ def evaluate_rule_matrix(
                 "evidence": evidence,
             }
         )
+
+    if unavailable_docs:
+        add("extraction_unavailable", "review", "warning",
+            "Some documents could not be read by AI; dependent validations are not conclusive.",
+            documents=[{"slot": d["slot"], "document_id": d.get("id"),
+                        **{k: (d.get("stage2") or {}).get(k) for k in ("error_code", "http_status", "message")
+                           if (d.get("stage2") or {}).get(k) is not None}}
+                       for d in unavailable_docs])
+    if strict_form and effective_metadata["declaration_provenance"]["status"] == "unavailable" and not any(d["slot"] == "cbre_vendor_form" for d in unavailable_docs):
+        add("form_declarations_unavailable", "review", "warning",
+            "Vendor-form declarations could not be verified.", slot="cbre_vendor_form")
+    if strict_form and effective_metadata["declaration_provenance"]["status"] == "extracted":
+        required_declarations = ["legal_name", "pan", "gstins", "cin", "ifsc", "account_number",
+                                 "bank_holder", "state_declared", "is_msme"]
+        if effective_metadata.get("is_msme") is True:
+            required_declarations.append("udyam_number")
+        undeclared = [key for key in required_declarations if effective_metadata.get(key) in (None, "", [])]
+        if undeclared:
+            add("form_declarations_missing", "review", "warning",
+                "Required declarations are missing or unreadable in the completed vendor form.",
+                missing_fields=undeclared, slot="cbre_vendor_form")
+    declaration_evidence = {"slot": "cbre_vendor_form"} if strict_form else {}
+    # Absent evidence is not a malformed identifier. Legacy mock runs keep their existing behavior.
+    suppress_missing = strict_form or bool(unavailable_docs)
 
     doc_slots = {document["slot"] for document in documents}
     msme_value = effective_metadata.get("is_msme")
@@ -287,9 +318,12 @@ def evaluate_rule_matrix(
     account = _first_value(effective_metadata, "account_number", "bank_account_number", "bank_account_no")
     bank_holder = _first_value(effective_metadata, "bank_holder", "bank_account_holder", "account_holder_name", "account_holder")
 
-    add("legal_name_present", "pass" if legal_name else "fail", "error", "Legal name is required")
-    add("pan_format", "pass" if is_valid_pan(pan) else "fail", "error", "PAN format is valid" if is_valid_pan(pan) else "PAN format is invalid", pan=pan)
-    add("gstin_present", "pass" if gstins else "fail", "error", "At least one GSTIN is required")
+    if legal_name or not suppress_missing:
+        add("legal_name_present", "pass" if legal_name else "fail", "error", "Legal name is required")
+    if pan or not suppress_missing:
+        add("pan_format", "pass" if is_valid_pan(pan) else "fail", "error", "PAN format is valid" if is_valid_pan(pan) else "PAN format is invalid", pan=pan, **declaration_evidence)
+    if gstins or not suppress_missing:
+        add("gstin_present", "pass" if gstins else "fail", "error", "At least one GSTIN is required")
     for index, gstin in enumerate(gstins):
         valid = is_valid_gstin(gstin)
         add(
@@ -297,7 +331,7 @@ def evaluate_rule_matrix(
             "pass" if valid else "fail",
             "error",
             "GSTIN checksum is valid" if valid else "GSTIN format or Mod-36 checksum is invalid",
-            gstin=gstin,
+            gstin=gstin, **declaration_evidence,
         )
         state_known = gstin[:2] in GST_STATE_CODES
         add(
@@ -320,15 +354,16 @@ def evaluate_rule_matrix(
                 declared_state=effective_metadata.get("state_declared"),
                 gstin_state=GST_STATE_CODES[gstin[:2]],
             )
-        linked = valid and gstin[2:12] == pan
-        add(
-            f"gstin_pan_link_{index + 1}",
-            "pass" if linked else "fail",
-            "error",
-            "GSTIN PAN matches the company PAN" if linked else "GSTIN PAN does not exactly match the company PAN",
-            pan=pan,
-            gstin_pan=gstin[2:12],
-        )
+        if pan or not suppress_missing:
+            linked = valid and gstin[2:12] == pan
+            add(
+                f"gstin_pan_link_{index + 1}",
+                "pass" if linked else "fail",
+                "error",
+                "GSTIN PAN matches the company PAN" if linked else "GSTIN PAN does not exactly match the company PAN",
+                pan=pan,
+                gstin_pan=gstin[2:12],
+            )
     gstin_retry_count = 0
     for document in documents:
         stage2 = document.get("stage2") or {}
@@ -347,33 +382,36 @@ def evaluate_rule_matrix(
         retry_budget=retry_budget,
     )
 
-    entity_type = str(metadata.get("entity_type", "company")).casefold()
+    entity_type = str(effective_metadata.get("entity_type", "company")).casefold()
     if cin:
-        add("cin_format", "pass" if is_valid_cin(cin) else "fail", "error", "CIN format is valid" if is_valid_cin(cin) else "CIN format is invalid", cin=cin)
-    elif entity_type in {"company", "private limited", "public limited", "limited"}:
+        add("cin_format", "pass" if is_valid_cin(cin) else "fail", "error", "CIN format is valid" if is_valid_cin(cin) else "CIN format is invalid", cin=cin, **declaration_evidence)
+    elif not suppress_missing and entity_type in {"company", "private limited", "public limited", "limited"}:
         add("cin_present", "review", "warning", "CIN was not supplied in metadata")
     if msme_docs_required:
         extracted_udyam = udyam
-        if not extracted_udyam:
-            for document in documents:
+        if not extracted_udyam and not strict_form:
+            for document in evidence_docs:
                 extracted_udyam = str(_fields(document).get("udyam_number", "")).strip().upper()
                 if extracted_udyam:
                     break
         valid_udyam = bool(extracted_udyam and is_valid_udyam(extracted_udyam))
-        add(
-            "udyam_format",
-            "pass" if valid_udyam else ("review" if not extracted_udyam else "fail"),
-            "error",
-            "Udyam number is valid" if valid_udyam else "Udyam number is missing or invalid",
-        )
+        if extracted_udyam or not suppress_missing:
+            add(
+                "udyam_format",
+                "pass" if valid_udyam else ("review" if not extracted_udyam else "fail"),
+                "error",
+                "Udyam number is valid" if valid_udyam else "Udyam number is missing or invalid", **declaration_evidence,
+            )
 
-    add("ifsc_format", "pass" if is_valid_ifsc(ifsc) else "fail", "error", "IFSC format is valid" if is_valid_ifsc(ifsc) else "IFSC format is invalid", ifsc=ifsc)
-    add(
-        "account_number_format",
-        "pass" if is_valid_account_number(account) else "fail",
-        "error",
-        "Bank account number format is valid" if is_valid_account_number(account) else "Bank account number must contain 6-18 digits",
-    )
+    if ifsc or not suppress_missing:
+        add("ifsc_format", "pass" if is_valid_ifsc(ifsc) else "fail", "error", "IFSC format is valid" if is_valid_ifsc(ifsc) else "IFSC format is invalid", ifsc=ifsc, **declaration_evidence)
+    if account or not suppress_missing:
+        add(
+            "account_number_format",
+            "pass" if is_valid_account_number(account) else "fail",
+            "error",
+            "Bank account number format is valid" if is_valid_account_number(account) else "Bank account number must contain 6-18 digits", **declaration_evidence,
+        )
 
     normalized_pan = normalize_identifier(pan)
     normalized_account = normalize_identifier(account)
@@ -386,18 +424,20 @@ def evaluate_rule_matrix(
         other_account = _first_value(other_metadata, "account_number", "bank_account_number")
         if normalized_account and normalized_account == normalize_identifier(other_account):
             duplicate_account = True
-    add(
-        "cross_vendor_pan",
-        "fail" if duplicate_pan else "pass",
-        "error",
-        "PAN is already associated with another submission" if duplicate_pan else "No cross-vendor PAN duplicate found",
-    )
-    add(
-        "cross_vendor_account",
-        "fail" if duplicate_account else "pass",
-        "error",
-        "Bank account is already associated with another submission" if duplicate_account else "No cross-vendor account duplicate found",
-    )
+    if normalized_pan or not suppress_missing:
+        add(
+            "cross_vendor_pan",
+            "fail" if duplicate_pan else "pass",
+            "error",
+            "PAN is already associated with another submission" if duplicate_pan else "No cross-vendor PAN duplicate found",
+        )
+    if normalized_account or not suppress_missing:
+        add(
+            "cross_vendor_account",
+            "fail" if duplicate_account else "pass",
+            "error",
+            "Bank account is already associated with another submission" if duplicate_account else "No cross-vendor account duplicate found",
+        )
     local_hashes = [str(document.get("sha256", "")) for document in documents if document.get("sha256")]
     duplicate_files = duplicate_values(local_hashes) | (set(local_hashes) & set(other_document_hashes))
     add(
@@ -420,7 +460,9 @@ def evaluate_rule_matrix(
     }
     identity_outcomes: list[str] = []
     bank_identity_outcomes: list[str] = []
-    for document in documents:
+    for document in evidence_docs:
+        if strict_form and document["slot"] == "cbre_vendor_form":
+            continue
         fields = _fields(document)
         candidate_name = _first_value(fields, "legal_name", "company_name", "vendor_name")
         if candidate_name and legal_name:
@@ -473,8 +515,10 @@ def evaluate_rule_matrix(
                 )
     identity_status = "fail" if "fail" in identity_outcomes else "review" if "review" in identity_outcomes or not identity_outcomes else "pass"
     bank_identity_status = "fail" if "fail" in bank_identity_outcomes else "review" if "review" in bank_identity_outcomes or not bank_identity_outcomes else "pass"
-    add("identity_name_match", identity_status, "error" if identity_status == "fail" else "warning", "Document names match the legal name or approved AOP alias" if identity_status == "pass" else "Legal-name identity needs reviewer attention")
-    add("bank_holder_match", bank_identity_status, "error" if bank_identity_status == "fail" else "warning", "Bank holder matches the declared holder or approved AOP alias" if bank_identity_status == "pass" else "Bank-holder identity needs reviewer attention")
+    if identity_outcomes or not suppress_missing:
+        add("identity_name_match", identity_status, "error" if identity_status == "fail" else "warning", "Document names match the legal name or approved AOP alias" if identity_status == "pass" else "Legal-name identity needs reviewer attention")
+    if bank_identity_outcomes or not suppress_missing:
+        add("bank_holder_match", bank_identity_status, "error" if bank_identity_status == "fail" else "warning", "Bank holder matches the declared holder or approved AOP alias" if bank_identity_status == "pass" else "Bank-holder identity needs reviewer attention")
 
     normalized_legal = normalize_name(legal_name)
     similar_vendor_names = []
@@ -486,20 +530,21 @@ def evaluate_rule_matrix(
             similarity = SequenceMatcher(None, normalized_legal, normalized_other).ratio()
             if similarity >= float(thresholds["near_dup_name_threshold"]):
                 similar_vendor_names.append(other_name)
-    add(
-        "near_duplicate_vendor_name",
-        "review" if similar_vendor_names else "pass",
-        "warning" if similar_vendor_names else "info",
-        "A similar vendor legal name exists and should be reviewed"
-        if similar_vendor_names
-        else "No near-duplicate vendor legal names found",
-        similar_names=similar_vendor_names,
-        threshold=thresholds["near_dup_name_threshold"],
-    )
+    if normalized_legal or not suppress_missing:
+        add(
+            "near_duplicate_vendor_name",
+            "review" if similar_vendor_names else "pass",
+            "warning" if similar_vendor_names else "info",
+            "A similar vendor legal name exists and should be reviewed"
+            if similar_vendor_names
+            else "No near-duplicate vendor legal names found",
+            similar_names=similar_vendor_names,
+            threshold=thresholds["near_dup_name_threshold"],
+        )
 
     max_bank_letter_age = policies["max_bank_letter_age_days"]
     if max_bank_letter_age is not None:
-        for document in documents:
+        for document in evidence_docs:
             if document.get("slot") != "bank_certificate":
                 continue
             fields = _fields(document)
@@ -520,29 +565,80 @@ def evaluate_rule_matrix(
 
     for document in documents:
         slot = document["slot"]
+        if extraction_unavailable(document, strict=strict_form):
+            continue
         classification = document.get("classification")
         if classification == "unknown" or not classification:
             add(f"classification_{document['id']}", "review", "warning", "Document classification is unavailable")
         elif classification != slot:
             add(f"classification_{document['id']}", "fail", "error", "Document classification does not match its upload slot", expected=slot, classified=classification)
+        if strict_form and not usable_evidence(document):
+            continue
         fields = _fields(document)
-        if slot == "company_pan" and fields.get("pan") and normalize_identifier(fields["pan"]) != normalized_pan:
-            add(f"document_pan_match_{document['id']}", "fail", "error", "PAN on the document does not match submission metadata")
-        if slot == "coi" and fields.get("cin") and normalize_identifier(fields["cin"]) != normalize_identifier(cin):
-            add(f"document_cin_match_{document['id']}", "fail", "error", "CIN on the document does not match submission metadata")
-        if slot == "udyam_cert" and fields.get("udyam_number") and normalize_identifier(fields["udyam_number"]) != normalize_identifier(udyam):
-            add(f"document_udyam_match_{document['id']}", "fail", "error", "Udyam number on the document does not match submission metadata")
-        if slot == "gst_cert" and fields.get("gstin"):
-            extracted_gstin = str(fields["gstin"]).strip().upper()
-            if extracted_gstin not in gstins:
-                add(f"document_gstin_match_{document['id']}", "fail", "error", "GSTIN on the document is not an exact submitted GSTIN")
+        if strict_form:
+            expected_fields = {
+                "coi": ("legal_name", "cin"),
+                "company_pan": ("legal_name", "pan"),
+                "gst_cert": ("legal_name", "gstin"),
+                "udyam_cert": ("legal_name", "udyam_number"),
+                "bank_certificate": ("bank_holder", "account_number", "ifsc"),
+                "cancelled_cheque": ("bank_holder", "account_number", "ifsc"),
+            }.get(slot, ())
+            missing_evidence = [key for key in expected_fields if not _first_value(fields, key)
+                                and not (key == "bank_holder" and slot == "bank_certificate"
+                                         and policies["allow_trade_name_on_bank_letter"] and _first_value(fields, "legal_name"))]
+            if missing_evidence:
+                add(f"evidence_fields_missing_{document['id']}", "review", "warning",
+                    "Supporting document has missing or unreadable verification fields.",
+                    slot=slot, missing_fields=missing_evidence)
+            # A present independent identifier must itself satisfy the existing format rules.
+            format_rules = {"pan": is_valid_pan, "gstin": is_valid_gstin, "cin": is_valid_cin,
+                            "udyam_number": is_valid_udyam, "ifsc": is_valid_ifsc,
+                            "account_number": is_valid_account_number}
+            for key in expected_fields:
+                value = _first_value(fields, key)
+                if value and key in format_rules and not format_rules[key](value):
+                    add(f"evidence_{key}_format_{document['id']}", "fail", "error",
+                        "Supporting document contains an invalid identifier.", slot=slot, field=key)
+        # Only compare read values against actual declarations. In form-driven
+        # mode a successful independent match is also recorded for auditability.
+        def compare(code: str, left: str, right: str, message: str, *, exact: bool = False) -> None:
+            if not left or (not right and suppress_missing):
+                return
+            matched = left == right if exact else identifiers_match(left, right)
+            if not matched or strict_form:
+                add(f"{code}_{document['id']}", "pass" if matched else "fail",
+                    "info" if matched else "error",
+                    "Supporting identifier matches the declared value" if matched else message, slot=slot)
+        if slot == "company_pan":
+            compare("document_pan_match", _first_value(fields, "pan"), pan,
+                    "PAN on the document does not match submission metadata")
+        if slot == "coi":
+            compare("document_cin_match", _first_value(fields, "cin"), cin,
+                    "CIN on the document does not match submission metadata")
+        if slot == "udyam_cert":
+            compare("document_udyam_match", _first_value(fields, "udyam_number"), udyam,
+                    "Udyam number on the document does not match submission metadata")
+        if slot == "gst_cert" and (gstins or not suppress_missing) and fields.get("gstin"):
+            matched = str(fields["gstin"]).strip().upper() in gstins
+            if not matched or strict_form:
+                add(f"document_gstin_match_{document['id']}", "pass" if matched else "fail",
+                    "info" if matched else "error", "GSTIN matches a declared GSTIN" if matched
+                    else "GSTIN on the document is not an exact submitted GSTIN", slot=slot)
         if slot in {"bank_certificate", "cancelled_cheque"}:
-            extracted_account = _first_value(fields, "account_number", "bank_account_number")
-            if extracted_account and normalize_identifier(extracted_account) != normalized_account:
-                add(f"document_account_match_{document['id']}", "fail", "error", "Bank account on the document does not match submission metadata")
-            extracted_ifsc = _first_value(fields, "ifsc", "ifsc_code").upper()
-            if extracted_ifsc and extracted_ifsc != ifsc:
-                add(f"document_ifsc_match_{document['id']}", "fail", "error", "IFSC on the document does not match submission metadata")
+            compare("document_account_match", _first_value(fields, "account_number", "bank_account_number"),
+                    account, "Bank account on the document does not match submission metadata")
+            compare("document_ifsc_match", _first_value(fields, "ifsc", "ifsc_code").upper(),
+                    ifsc, "IFSC on the document does not match submission metadata", exact=True)
+
+    if strict_form and gstins:
+        evidence_gstins = {_first_value(_fields(d), "gstin").upper()
+                           for d in evidence_docs if d["slot"] == "gst_cert"}
+        unverified = set(gstins) - evidence_gstins
+        if unverified and not any(d["slot"] == "gst_cert" for d in unavailable_docs):
+            add("declared_gstin_evidence_missing", "review", "warning",
+                "Not every declared GSTIN has a readable matching registration certificate.",
+                unverified_count=len(unverified), slot="gst_cert")
 
     for slot, expected_signals in {
         "signed_agreement": ("signature_present", "stamp_present"),
@@ -553,7 +649,7 @@ def evaluate_rule_matrix(
             expected_signals = tuple(signal for signal in expected_signals if signal != "signature_present")
         if slot == "cbre_vendor_form" and not policies["require_company_stamp_on_cbre_form"]:
             expected_signals = tuple(signal for signal in expected_signals if signal != "stamp_present")
-        matching = [document for document in documents if document["slot"] == slot]
+        matching = [document for document in evidence_docs if document["slot"] == slot]
         if not matching:
             continue
         for signal_name in expected_signals:
@@ -567,7 +663,7 @@ def evaluate_rule_matrix(
                 result, severity = "review", "warning"
             add(code, result, severity, f"{signal_name.replace('_', ' ').title()} evidence for {slot}")
 
-    cheque = next((doc for doc in documents if doc["slot"] == "cancelled_cheque"), None)
+    cheque = next((doc for doc in evidence_docs if doc["slot"] == "cancelled_cheque"), None)
     if cheque:
         cancelled = _signal(cheque, "cancelled_mark_present")
         add(

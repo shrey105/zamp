@@ -36,5 +36,5 @@ class RunEvents:
             with transaction(self.database_path) as conn:
                 conn.execute(
                     "UPDATE run_events SET status=?,message=?,completed_at=?,duration_ms=? WHERE id=?",
-                    (status, result["message"], now(), round((monotonic() - start) * 1000), event_id),
+                    (("failed" if status == "failed" or result.get("status") == "failed" else "completed"), result["message"], now(), round((monotonic() - start) * 1000), event_id),
                 )

@@ -12,6 +12,7 @@ from typing import Any
 from pypdf import PdfWriter
 
 from .db import connect, transaction
+from .declarations import DECLARATION_KEYS, extraction_unavailable, resolve_vendor_declarations
 from .fixtures import demo_fixtures
 from .gemini import classify_and_extract, utc_now
 from .extraction_service import extract_with_retries
@@ -55,6 +56,11 @@ def append_audit_event(
 
 
 def normalize_metadata(raw_metadata: dict[str, Any]) -> dict[str, Any]:
+    if raw_metadata.get("declaration_source") == "vendor_form":
+        # The form, not arbitrary client fields or prior extracted values, is authoritative.
+        raw_metadata = {k: v for k, v in raw_metadata.items()
+                        if k not in {key for aliases in DECLARATION_KEYS.values() for key in aliases}
+                        and k != "declaration_provenance"}
     metadata = SubmissionMetadata.model_validate(raw_metadata).model_dump(exclude_none=True)
     legal_name = str(
         metadata.get("legal_name_declared")
@@ -191,6 +197,7 @@ def _save_submission(
                 }
             )
 
+        metadata = resolve_vendor_declarations(metadata, prepared)
         with transaction(database_path) as connection:
             if parent_id and not connection.execute("SELECT 1 FROM submissions WHERE id = ?", (parent_id,)).fetchone():
                 raise MissingParentSubmission(parent_id)
@@ -245,7 +252,7 @@ def _save_submission(
                 other_hashes,
             )
             for item in prepared:
-                if item["stage2"].get("needs_human_review"):
+                if item["stage2"].get("needs_human_review") and not extraction_unavailable(item, strict=metadata.get("declaration_source") == "vendor_form"):
                     checks.append(
                         {
                             "code": f"stage2_review_{item['id']}",
@@ -266,6 +273,7 @@ def _save_submission(
                         "classification": item["stage2"].get("classification", "unknown"),
                         "source": item["stage2"].get("source"),
                         "cached": item["stage2"].get("cached", False),
+                        **{key: item["stage2"][key] for key in ("error_code", "http_status", "message") if key in item["stage2"]},
                     }
                     for item in prepared
                 ],
