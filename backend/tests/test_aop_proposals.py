@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Generator
 
 import pytest
-from fastapi.testclient import TestClient
+from backend.tests.auth_helpers import ReviewerClient as TestClient, TEST_PASSWORD
 
 from backend.app.aop_service import _classify_transition, apply_patch, normalize_aop_config, run_regression_dry_run
 from backend.app.config import Settings
@@ -33,6 +33,7 @@ def temporary_workspace() -> Generator[Path, None, None]:
 
 def make_settings(directory: Path) -> Settings:
     return Settings(
+        reviewer_password=TEST_PASSWORD,
         mock_mode=True,
         gemini_review_enabled=True,
         gemini_api_key="",

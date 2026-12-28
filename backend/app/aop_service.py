@@ -289,14 +289,18 @@ def run_regression_dry_run(database_path: Path, proposed_config: dict[str, Any])
         unvisited.difference_update(family)
         for member in family:
             families[member] = family
+    excluded_statuses = {"draft","processing","processing_failed","duplicate_candidate"}
+    eligible = {row["id"] for row in submissions if row["status"] not in excluded_statuses}
     cases: list[dict[str, Any]] = []
     for submission in submissions:
+        if submission["id"] not in eligible:
+            continue
         submission_id = submission["id"]
         documents = documents_by_id[submission_id]
         if not documents:
             continue
         family = families.get(submission_id, {submission_id})
-        prior_ids = [other_id for other_id in all_metadata if other_id not in family]
+        prior_ids = [other_id for other_id in all_metadata if other_id not in family and other_id in eligible]
         prior_rows = [{"id": other_id, "metadata": all_metadata[other_id]} for other_id in prior_ids]
         prior_hashes = [digest for other_id in prior_ids for digest in hashes_by_id[other_id]]
         old_status, old_checks = _evaluate_snapshot(

@@ -5,7 +5,7 @@ from dataclasses import replace
 
 import httpx
 import pytest
-from fastapi.testclient import TestClient
+from backend.tests.auth_helpers import ReviewerClient as TestClient, TEST_PASSWORD
 
 from backend.app.db import connect, initialize_database
 from backend.app.gemini import classify_and_extract

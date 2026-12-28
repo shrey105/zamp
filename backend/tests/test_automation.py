@@ -3,7 +3,7 @@ import json
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
-from fastapi.testclient import TestClient
+from backend.tests.auth_helpers import ReviewerClient as TestClient, TEST_PASSWORD
 
 from backend.app.automation_service import build_exception_report, process_followups
 from backend.app.db import connect

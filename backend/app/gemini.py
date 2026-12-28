@@ -280,6 +280,7 @@ async def classify_and_extract(
     database_path: Path,
     focus: tuple[str, ...] = (),
     retry_attempt: int = 0,
+    force_extract: bool = False,
 ) -> dict[str, Any]:
     if mock_mode:
         return {
@@ -312,7 +313,7 @@ async def classify_and_extract(
             """,
             (digest, model_name, prompt_version),
         ).fetchone()
-    if cached:
+    if cached and not force_extract:
         try:
             result = json.loads(cached["response_json"])
             if isinstance(result, dict) and _cacheable(result, slot):

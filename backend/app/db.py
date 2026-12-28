@@ -9,6 +9,11 @@ from typing import Generator
 
 SCHEMA = """
 PRAGMA foreign_keys = ON;
+CREATE TABLE IF NOT EXISTS reviewer_sessions (
+    token_hash TEXT PRIMARY KEY,
+    credential_hash TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS submissions (
     id TEXT PRIMARY KEY,
     parent_submission_id TEXT REFERENCES submissions(id),

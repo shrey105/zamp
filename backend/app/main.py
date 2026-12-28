@@ -8,11 +8,19 @@ import uuid
 from contextlib import asynccontextmanager
 from typing import Any
 
+from pydantic import BaseModel, Field
+from typing import Literal
+
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from .config import Settings
+from .reviewer_auth import install_auth
+from .case_service import case_details, case_index
+from .lifecycle import (LifecycleError, create_draft, save_draft, open_revision, reserve_verification,
+                        verify_persisted, reserve_scoped_revision, scoped_receipt)
+from . import resubmit_service
 from .db import connect, initialize_database, transaction
 from .models import OverrideRequest
 from .aop_service import (
@@ -40,8 +48,6 @@ from .resubmit_service import (
     create_resubmit_link,
     get_resubmit_info,
     get_submission_diff,
-    process_resubmission,
-    reserve_resubmission,
 )
 from .schemas import DiscardAopProposalRequest, MergeAopProposalRequest, ProposeAopRequest, ResubmitLinkRequest
 from .security import UploadTooLarge, UnsafeUpload, inspect_and_sanitize, read_upload_bytes
@@ -54,6 +60,12 @@ from .run_events import RunEvents, now as event_now
 from .security import safe_original_filename
 
 logger = logging.getLogger(__name__)
+
+
+class RevisionRequest(BaseModel):
+    mode: Literal["replace","rerun"] = "replace"
+    reason: str = Field(min_length=1, max_length=2000)
+
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -83,6 +95,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
     application.state.settings = config
+    install_auth(application, config)
+
+    @application.exception_handler(LifecycleError)
+    async def lifecycle_error(_request: Request, exc: LifecycleError):
+        return JSONResponse({"detail": str(exc)}, status_code=exc.status)
+
 
     @application.exception_handler(UnsafeUpload)
     async def unsafe_upload_handler(_request: Request, exc: UnsafeUpload) -> JSONResponse:
@@ -158,6 +176,78 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return
         await complete_automation(config, submission_id, live=True)
 
+    @application.post("/api/submissions/drafts", status_code=201)
+    def new_draft():
+        return create_draft(config.database_path)
+
+    @application.put("/api/submissions/{submission_id}/draft")
+    async def update_draft(submission_id: str, request: Request):
+        try:
+            form = await request.form(max_files=32,max_fields=4,max_part_size=64*1024)
+        except Exception as exc:
+            raise HTTPException(400,"Could not parse draft multipart upload") from exc
+        try:
+            if set(form.keys()) - (SUPPORTED_DOCUMENT_TYPES | {"metadata_json","remove_slots_json","remove_document_ids_json","expected_updated_at"}):
+                raise HTTPException(422,"Unsupported draft fields")
+            try:
+                metadata = json.loads(form.get("metadata_json","{}"))
+                remove_slots = json.loads(form.get("remove_slots_json","[]"))
+                remove_ids = json.loads(form.get("remove_document_ids_json","[]"))
+                if not isinstance(metadata,dict) or not isinstance(remove_slots,list) or not all(isinstance(s,str) for s in remove_slots) or not isinstance(remove_ids,list) or not all(isinstance(s,str) for s in remove_ids):
+                    raise ValueError()
+            except (ValueError,TypeError) as exc:
+                raise HTTPException(422,"Invalid draft metadata or removed slots") from exc
+            files = []
+            for slot in SUPPORTED_DOCUMENT_TYPES:
+                uploads = form.getlist(slot)
+                if slot != "gst_cert" and len(uploads)>1:
+                    raise HTTPException(422,"Only GST accepts multiple files")
+                for upload in uploads:
+                    if not isinstance(upload,StarletteUploadFile):
+                        raise HTTPException(422,f"{slot} must contain a file")
+                    content = read_upload_bytes(upload,config.max_upload_bytes)
+                    validated = inspect_and_sanitize(upload.filename or "",content,max_bytes=config.max_upload_bytes,
+                               max_pdf_pages=config.max_pdf_pages,max_image_pixels=config.max_image_pixels)
+                    files.append({"slot":slot,"content":validated.content,"media_type":validated.media_type,
+                                  "original_filename":upload.filename or "upload"})
+            try:
+                return save_draft(config,submission_id,metadata,files,remove_slots,remove_ids,form.get("expected_updated_at"))
+            except (ValueError,TypeError) as exc:
+                if isinstance(exc,LifecycleError):
+                    raise
+                raise HTTPException(422,str(exc)) from exc
+        finally:
+            await form.close()
+
+    @application.post("/api/submissions/{submission_id}/reopen")
+    def reopen(submission_id: str, payload: RevisionRequest):
+        return open_revision(config,submission_id,payload.mode,payload.reason)
+
+    async def run_saved(submission_id, *, scoped=False):
+        try:
+            await verify_persisted(config,submission_id,extractor=resubmit_service.classify_and_extract if scoped else None)
+        except Exception:
+            logger.exception("Saved verification failed for %s",submission_id)
+            with transaction(config.database_path) as connection:
+                connection.execute("UPDATE submissions SET status='processing_failed',updated_at=? WHERE id=? AND status='processing'",
+                                   (event_now(),submission_id))
+                append_audit_event(connection,submission_id,"VERIFICATION_FAILED",{"status":"processing_failed"})
+            return
+        with connect(config.database_path) as connection:
+            row = connection.execute("SELECT status FROM submissions WHERE id=?",(submission_id,)).fetchone()
+        if row and row["status"] != "duplicate_candidate":
+            await complete_automation(config,submission_id,live=True)
+
+    @application.post("/api/submissions/{submission_id}/verify")
+    async def verify(submission_id: str, response: Response, background_tasks: BackgroundTasks):
+        result = reserve_verification(config,submission_id)
+        if result["queued"]:
+            with RunEvents(config.database_path,submission_id).stage("accepted","Saved documents accepted for verification"):
+                pass
+            background_tasks.add_task(run_saved,submission_id)
+            response.status_code = 202
+        return result
+
     @application.post("/api/submissions", status_code=201)
     async def submit(request: Request, response: Response, background_tasks: BackgroundTasks, live: bool = False) -> dict[str, Any]:
         try:
@@ -218,8 +308,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     submission_id = str(uuid.uuid4())
                     started = event_now()
                     with transaction(config.database_path) as connection:
-                        if parent_id and not connection.execute("SELECT 1 FROM submissions WHERE id=?", (parent_id,)).fetchone():
-                            raise MissingParentSubmission(parent_id)
+                        if parent_id:
+                            current = connection.execute("SELECT status FROM submissions WHERE id=?", (parent_id,)).fetchone()
+                            if not current:
+                                raise MissingParentSubmission(parent_id)
+                            if current["status"] in {"draft","processing","duplicate_candidate","approved"} or not case_details(connection,parent_id)["is_latest"]:
+                                raise MissingParentDocument("Open the current vendor case and choose an authorized revision")
                         connection.execute(
                             "INSERT INTO submissions(id,parent_submission_id,status,decision_source,metadata_json,created_at,updated_at) VALUES (?,?,'processing','user',?,?,?)",
                             (submission_id,parent_id,json.dumps(normalized),started,started),
@@ -256,6 +350,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         status: str | None = None,
         search: str | None = None,
         q: str | None = None,
+        latest_only: bool = False,
         limit: int = Query(default=50, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
     ) -> dict[str, Any]:
@@ -272,10 +367,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 params.append(status.strip().lower())
             if where:
                 query += " WHERE " + " AND ".join(where)
-            query += " GROUP BY s.id ORDER BY s.created_at DESC"
+            query += " GROUP BY s.id ORDER BY s.updated_at DESC, s.created_at DESC"
             rows = connection.execute(query, params).fetchall()
             summaries = []
+            indexed_rows, roots, latest = case_index(connection)
             for row in rows:
+                case_latest = latest.get(roots[row["id"]], row["id"])
+                if latest_only and case_latest != row["id"]:
+                    continue
                 metadata = json.loads(row["metadata_json"])
                 haystack = " ".join(
                     [
@@ -293,6 +392,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     {
                         "id": row["id"],
                         "parent_submission_id": row["parent_submission_id"],
+                        "case_id": roots[row["id"]],
+                        "latest_submission_id": case_latest,
+                        "latest_status": indexed_rows[case_latest]["status"],
+                        "is_latest": case_latest == row["id"],
                         "status": row["status"],
                         "decision_source": row["decision_source"],
                         "legal_name": metadata.get("legal_name") or metadata.get("company_name", ""),
@@ -312,6 +415,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             submission = connection.execute("SELECT * FROM submissions WHERE id = ?", (submission_id,)).fetchone()
             if not submission:
                 raise HTTPException(status_code=404, detail="Submission not found")
+            case = case_details(connection,submission_id)
             documents = connection.execute(
                 "SELECT * FROM documents WHERE submission_id = ? ORDER BY slot, created_at",
                 (submission_id,),
@@ -341,6 +445,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ).fetchone()
         return {
             "id": submission["id"],
+            **case,
+            "children": [dict(row) for row in children],
+            "duplicate_candidates": json.loads(submission["stage2_summary_json"]).get("duplicate_candidates", []),
             "parent_submission_id": submission["parent_submission_id"],
             "aop_version": submission["aop_version"],
             "child_submission_ids": [row["id"] for row in children],
@@ -376,6 +483,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "size_bytes": row["size_bytes"],
                     "sha256": row["sha256"],
                     "classification": row["classification"],
+                    "is_inherited": bool(row["is_inherited"]),
+                    "reused_from_document_id": row["reused_from_document_id"],
                     "stage2": json.loads(row["stage2_json"]),
                     "preview_url": f"/api/documents/{row['id']}/file",
                     "created_at": row["created_at"],
@@ -665,6 +774,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 submission_id,
                 payload.reviewer_name,
                 payload.expires_in_days,
+                allow_correctable_rejected=True,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Submission not found") from exc
@@ -678,21 +788,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except ResubmitTokenError as exc:
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
-    async def run_queued_resubmission(child_id, token, uploads):
-        try:
-            await process_resubmission(config.database_path, config.upload_dir, token, uploads,
-                                       mock_mode=config.mock_mode, gemini_review_enabled=config.gemini_review_enabled,
-                                       api_key=config.gemini_api_key, model_name=config.gemini_model, child_id=child_id)
-        except Exception:
-            logger.exception("Scoped re-verification failed for %s", child_id)
-            with transaction(config.database_path) as connection:
-                connection.execute("UPDATE submissions SET status='processing_failed',updated_at=? WHERE id=?", (event_now(), child_id))
-                append_audit_event(connection, child_id, "VERIFICATION_FAILED", {"status": "processing_failed"})
-            return
-        await complete_automation(config, child_id, live=True)
+    @application.get("/api/resubmit/{token}/receipt")
+    def receipt(token: str):
+        return scoped_receipt(config,token)
 
     @application.post("/api/resubmit/{token}")
     async def receive_resubmission(token: str, request: Request, response: Response, background_tasks: BackgroundTasks, live: bool = False) -> dict[str, Any]:
+        # Reject invalid or expired bearer links before reading uploaded files.
+        try:
+            resubmit_service._active_token(config.database_path,token)
+        except ResubmitTokenError as exc:
+            raise HTTPException(exc.status_code,str(exc)) from exc
         try:
             form = await request.form(max_files=32, max_fields=32, max_part_size=64 * 1024)
         except Exception as exc:
@@ -730,25 +836,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         await upload.close()
             try:
                 if live:
-                    result = reserve_resubmission(config.database_path, token, uploads)
+                    result = reserve_scoped_revision(config, token, uploads)
                     child_id = result["child_submission_id"]
                     with RunEvents(config.database_path, child_id).stage("accepted", "Accepted requested replacement documents"):
                         pass
-                    background_tasks.add_task(run_queued_resubmission, child_id, token, uploads)
+                    background_tasks.add_task(run_saved, child_id, scoped=True)
                     response.status_code = 202
                     return result
-                result = await process_resubmission(
-                    config.database_path,
-                    config.upload_dir,
-                    token,
-                    uploads,
-                    mock_mode=config.mock_mode,
-                    gemini_review_enabled=config.gemini_review_enabled,
-                    api_key=config.gemini_api_key,
-                    model_name=config.gemini_model,
-                )
-                await complete_automation(config, result["child_submission_id"])
-                return result
+                result = reserve_scoped_revision(config,token,uploads)
+                try:
+                    outcome = await verify_persisted(config,result["child_submission_id"],extractor=resubmit_service.classify_and_extract)
+                except Exception:
+                    logger.exception("Saved scoped verification failed")
+                    with transaction(config.database_path) as connection:
+                        connection.execute("UPDATE submissions SET status='processing_failed',updated_at=? WHERE id=?",
+                                           (event_now(),result["child_submission_id"]))
+                    return {**result,"status":"processing_failed","message":"Files are saved; the reviewer can retry verification."}
+                await complete_automation(config,result["child_submission_id"])
+                return {**result,"status":outcome["status"],"message":"Your resubmission was received and verification completed."}
             except ResubmitTokenError as exc:
                 raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
         finally:

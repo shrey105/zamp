@@ -12,6 +12,7 @@ from typing import Any
 from pypdf import PdfWriter
 
 from .db import connect, transaction
+from .case_service import case_details, find_candidates
 from .declarations import DECLARATION_KEYS, extraction_unavailable, resolve_vendor_declarations
 from .fixtures import demo_fixtures
 from .gemini import classify_and_extract, utc_now
@@ -123,8 +124,7 @@ def _other_submissions(
     submission_id: str,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     rows = connection.execute(
-        "SELECT id, parent_submission_id, metadata_json FROM submissions WHERE status NOT IN ('processing','processing_failed') OR id = ? ORDER BY created_at",
-        (submission_id,)
+        "SELECT id, parent_submission_id, metadata_json, status FROM submissions ORDER BY created_at"
     ).fetchall()
     related: dict[str, set[str]] = {}
     for row in rows:
@@ -141,7 +141,7 @@ def _other_submissions(
                 family_ids.add(related_id)
                 frontier.append(related_id)
     other_rows = [
-        row for row in rows if row["id"] not in family_ids
+        row for row in rows if row["id"] not in family_ids and row["status"] not in {"processing", "processing_failed", "draft", "duplicate_candidate"}
     ]
     other_ids = [row["id"] for row in other_rows]
     hashes: list[str] = []
@@ -175,6 +175,7 @@ def _save_submission(
     *,
     source: str = "user",
     reviewer_hint: bool = False,
+    detect_existing: bool = False,
 ) -> dict[str, Any]:
     now = utc_now()
     stored_paths: list[Path] = []
@@ -182,6 +183,9 @@ def _save_submission(
     try:
         upload_dir.mkdir(parents=True, exist_ok=True)
         for item in files:
+            if item.get("persisted"):
+                prepared.append({**item,"classification":item["stage2"].get("classification","unknown")})
+                continue
             storage_name = str(uuid.uuid4())
             path = upload_dir / storage_name
             with path.open("xb") as target:
@@ -211,6 +215,12 @@ def _save_submission(
                 (submission_id, parent_id, source, json.dumps(metadata, sort_keys=True), now, now),
             )
             for item in prepared:
+                if item.get("persisted"):
+                    changed = connection.execute("UPDATE documents SET classification=?,stage2_json=? WHERE id=? AND submission_id=?",
+                        (item["stage2"].get("classification","unknown"),json.dumps(item["stage2"],sort_keys=True),item["id"],submission_id))
+                    if changed.rowcount != 1:
+                        raise MissingParentDocument("Saved evidence changed during verification")
+                    continue
                 connection.execute(
                     """
                     INSERT INTO documents(
@@ -262,10 +272,36 @@ def _save_submission(
                             "evidence": {"slot": item["slot"], "source": item["stage2"].get("source")},
                         }
                     )
-            status = route_decision(checks, reviewer_hint=reviewer_hint)
+            # A changed valid PAN on a revision is not automatically a new vendor identity.
+            if parent_id:
+                from .validators import is_valid_pan
+                ancestor = parent_id
+                while ancestor:
+                    prior = connection.execute("SELECT parent_submission_id,metadata_json FROM submissions WHERE id=?", (ancestor,)).fetchone()
+                    if not prior:
+                        break
+                    old_pan = str(json.loads(prior["metadata_json"]).get("pan") or "").upper()
+                    new_pan = str(metadata.get("pan") or "").upper()
+                    if is_valid_pan(old_pan):
+                        if is_valid_pan(new_pan) and new_pan != old_pan:
+                            checks.append({"code":"case_identity_changed","status":"fail","severity":"error",
+                                "message":"Declared PAN differs from the existing vendor case; reviewer verification is required.",
+                                "evidence":{"slot":"cbre_vendor_form"}})
+                        break
+                    ancestor = prior["parent_submission_id"]
+            matches = find_candidates(connection,submission_id,metadata,documents_for_rules) if detect_existing and not parent_id else []
+            status = "duplicate_candidate" if matches else route_decision(checks, reviewer_hint=reviewer_hint)
+            if matches:
+                checks.append({"code":"existing_vendor_candidate","status":"review","severity":"warning",
+                               "message":"An existing vendor case matches this application. Open the existing case rather than registering it again.",
+                               "evidence":{"candidates":matches}})
+                append_audit_event(connection,submission_id,"EXISTING_VENDOR_FOUND",{"candidates":matches},"reviewer")
             run_id = str(uuid.uuid4())
             stage2_summary = {
                 "source": source,
+                "duplicate_candidates": matches,
+                "docs_inherited_count": sum(bool(item.get("carried_forward")) for item in prepared),
+                "docs_reprocessed_count": sum(not bool(item.get("carried_forward")) for item in prepared),
                 "documents": [
                     {
                         "document_id": item["id"],
@@ -352,13 +388,17 @@ async def create_submission(
         raise ValueError("parent_submission_id must be a UUID string")
     with connect(database_path) as connection:
         parent = (
-            connection.execute("SELECT metadata_json FROM submissions WHERE id = ?", (parent_id,)).fetchone()
+            connection.execute("SELECT metadata_json,status FROM submissions WHERE id = ?", (parent_id,)).fetchone()
             if parent_id
             else None
         )
         if parent_id and not parent:
             raise MissingParentSubmission(str(parent_id))
         if parent:
+            if parent["status"] in {"draft","processing","duplicate_candidate","approved"}:
+                raise MissingParentDocument("Open the current vendor case before creating a revision")
+            if connection.execute("SELECT 1 FROM submissions WHERE parent_submission_id=? AND id<>? AND status NOT IN ('duplicate_candidate')", (parent_id,submission_id)).fetchone():
+                raise MissingParentDocument("A newer vendor case revision already exists")
             parent_metadata = json.loads(parent["metadata_json"])
             for key, value in parent_metadata.items():
                 if key != "parent_submission_id" and metadata.get(key) in (None, "", []):
@@ -419,7 +459,7 @@ async def create_submission(
             gst_remaining = max(0, gst_remaining - int(stage2.get("retry_count", 0)))
         staged_files.append({**item, "stage2": stage2})
     with (events.stage("rule_matrix", "Running deterministic rule matrix and routing decision") if events else nullcontext({})) as event:
-        result = _save_submission(database_path, upload_dir, submission_id, parent_id, metadata, staged_files)
+        result = _save_submission(database_path, upload_dir, submission_id, parent_id, metadata, staged_files, detect_existing=True)
         event["message"] = f"Rule matrix completed; decision: {result['status']}"
     return result
 
@@ -513,8 +553,10 @@ def apply_override(database_path: Path, submission_id: str, payload: OverrideReq
         submission = connection.execute("SELECT id, status FROM submissions WHERE id = ?", (submission_id,)).fetchone()
         if not submission:
             raise KeyError(submission_id)
-        if submission["status"] == "processing":
-            raise ValueError("Wait for verification to finish before overriding")
+        if submission["status"] in {"processing","processing_failed","draft","duplicate_candidate"}:
+            raise ValueError("Only completed verification decisions can be overridden")
+        if not case_details(connection, submission_id)["is_latest"]:
+            raise ValueError("Only the latest revision of a vendor case can be overridden")
         aop_proposal_id: str | None = None
         if payload.save_alias_to_aop:
             base_version, current_config = active_aop_config(connection)

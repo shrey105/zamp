@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
   Activity, ArrowDownUp, ArrowLeft, ArrowRight, ArrowUpRight, BadgeCheck, Building2, Check, Copy,
   CheckCircle2, ChevronDown, CircleHelp, Clock3, FileCheck2, FileText, Filter,
@@ -17,7 +17,7 @@ function getId(value: Submission): string {
 }
 
 function getName(value: Submission): string {
-  return String(value.vendor_name ?? value.company_name ?? value.vendor_email ?? value.email ?? "Unnamed vendor");
+  return String(value.vendor_name || value.company_name || value.vendor_email || value.email || "Unnamed vendor");
 }
 
 function getChecks(value: Submission): CheckResult[] {
@@ -49,7 +49,7 @@ function getDocuments(value: Submission): SubmissionDocument[] {
 function hasDocument(documents: SubmissionDocument[], type: DocumentType): boolean {
   return documents.some((document) => {
     const metadata = document as Record<string, unknown>;
-    const keys = [document.id, document.name, metadata.document_type, metadata.document_type_id, metadata.type, metadata.key];
+    const keys = [document.id, document.name, metadata.document_type, metadata.document_type_id, metadata.type, metadata.key, metadata.slot];
     return keys.some((value) => {
       const normalized = String(value ?? "").toLowerCase();
       return normalized === type.id.toLowerCase() || normalized === type.name.toLowerCase();
@@ -97,11 +97,44 @@ function Empty({ title, body, action }: { title: string; body: string; action?: 
 }
 
 function App() {
-  const [mobileOpen, setMobileOpen] = useState(false);
   const location = useLocation();
-  if (location.pathname.startsWith("/resubmit/")) {
-    return <Routes><Route path="/resubmit/:token" element={<ResubmitPortal />} /></Routes>;
-  }
+  if (location.pathname.startsWith("/resubmit/")) return <Routes><Route path="/resubmit/:token" element={<ResubmitPortal />} /></Routes>;
+  return <ReviewerGate />;
+}
+
+function ReviewerGate() {
+  const [session,setSession] = useState<{authenticated:boolean;configured:boolean}|null>(null);
+  const [password,setPassword] = useState("");
+  const [busy,setBusy] = useState(false);
+  const [error,setError] = useState("");
+  const load = useCallback(async () => {
+    try { setSession(await api.session()); setError(""); }
+    catch(err) { setError((err as Error).message); }
+  },[]);
+  useEffect(()=>{ void load(); const expired=()=>setSession({authenticated:false,configured:true});
+    window.addEventListener("zamp-auth-required",expired); return ()=>window.removeEventListener("zamp-auth-required",expired); },[load]);
+  const login = async (e:FormEvent) => {
+    e.preventDefault(); setBusy(true); setError("");
+    try { setSession(await api.login(password)); setPassword(""); }
+    catch(err) { setError((err as Error).message); }
+    finally {setBusy(false);}
+  };
+  const logout = async () => {
+    try { await api.logout(); setSession({authenticated:false,configured:true}); }
+    catch(err) {setError((err as Error).message);}
+  };
+  if (session?.authenticated) return <ReviewerWorkspace onLogout={()=>void logout()}/>;
+  return <div className="vendor-portal"><main className="vendor-portal-main"><section className="panel portal-card reviewer-login">
+    <span className="brand-symbol"><Shield size={22}/></span><h1>Reviewer sign in</h1><p>Sign in to reopen vendor cases, drafts and verification history.</p>
+    {error && <ErrorNotice message={error} retry={!session ? ()=>void load() : undefined}/>}
+    {!session && !error && <Loading label="Checking access…"/>}
+    {session && !session.configured && <div className="notice notice-warn">Set REVIEWER_PASSWORD (at least 12 characters) in backend/.env and restart the backend.</div>}
+    {session?.configured && <form onSubmit={e=>void login(e)}><label className="field"><span>Reviewer password</span><input type="password" autoComplete="current-password" required value={password} onChange={e=>setPassword(e.target.value)}/></label><button className="button button-primary" disabled={busy}>{busy?"Signing in…":"Sign in"}</button></form>}
+  </section></main></div>;
+}
+
+function ReviewerWorkspace({ onLogout }: {onLogout:()=>void}) {
+  const [mobileOpen,setMobileOpen] = useState(false);
   return <div className="app-shell">
     <aside className={`sidebar ${mobileOpen ? "sidebar-open" : ""}`}>
       <Link to="/" className="brand" onClick={() => setMobileOpen(false)}>
@@ -116,7 +149,7 @@ function App() {
       </nav>
       <div className="sidebar-bottom">
         <div className="support-card"><span className="support-icon"><CircleHelp size={15} /></span><div><b>Need a hand?</b><small>Contact operations support</small></div><ArrowRight size={14} /></div>
-        <div className="user-chip"><span className="avatar">ZO</span><span><b>Zamp Operations</b><small>Verification team</small></span><ChevronDown size={15} /></div>
+        <div className="user-chip"><span className="avatar">ZO</span><span><b>Zamp Operations</b><small>Verification team</small></span><button className="text-button" onClick={onLogout}>Sign out</button></div>
       </div>
     </aside>
     {mobileOpen && <button className="mobile-scrim" aria-label="Close navigation" onClick={() => setMobileOpen(false)} />}
@@ -129,10 +162,10 @@ function App() {
       <main className="content">
         <Routes>
           <Route path="/" element={<Overview />} />
-          <Route path="/submit" element={<SubmissionForm />} />
-          <Route path="/submit/:id" element={<SubmissionForm />} />
+          <Route path="/submit" element={<NewDraft />} />
+          <Route path="/submit/:id" element={<DraftRoute />} />
           <Route path="/resubmit/:token" element={<ResubmitPortal />} />
-          <Route path="/submissions/:id" element={<RunView />} />
+          <Route path="/submissions/:id" element={<RunRoute />} />
           <Route path="/history" element={<HistoryPage />} />
           <Route path="/aop" element={<AopPage />} />
           <Route path="*" element={<Overview />} />
@@ -153,15 +186,15 @@ function Overview() {
   const [error, setError] = useState("");
   const load = useCallback(async () => {
     setLoading(true); setError("");
-    try { setSubmissions(await api.submissions()); } catch (err) { setError((err as Error).message); }
+    try { setSubmissions(await api.submissions({latestOnly:true})); } catch (err) { setError((err as Error).message); }
     finally { setLoading(false); }
   }, []);
   useEffect(() => { void load(); }, [load]);
   const stats = useMemo(() => ({
     total: submissions.length,
-    active: submissions.filter((s) => ["processing", "pending_resubmit", "needs_review", "incomplete"].includes(String(s.status))).length,
+    active: submissions.filter((s) => ["draft", "processing", "pending_resubmit", "needs_review", "incomplete"].includes(String(s.status))).length,
     passed: submissions.filter((s) => String(s.status) === "approved").length,
-    attention: submissions.filter((s) => /fail|reject|manual|review/i.test(String(s.status))).length,
+    attention: submissions.filter((s) => /fail|reject|manual|review|duplicate/.test(String(s.status))).length,
   }), [submissions]);
   return <>
     <PageHeading eyebrow="OVERVIEW · VENDOR VERIFICATION" title="Verification pipeline" description="Review vendor submissions, monitor checks, and keep onboarding moving." action={<Link className="button button-primary" to="/submit"><Plus size={17} />New submission</Link>} />
@@ -191,9 +224,9 @@ function StatCard({ label, value, icon, detail, tone = "violet" }: { label: stri
 }
 
 function SubmissionTable({ rows }: { rows: Submission[] }) {
-  return <div className="table-wrap"><table><thead><tr><th>VENDOR</th><th>SUBMISSION ID</th><th>STATUS</th><th>SUBMITTED</th><th><span className="sr-only">Open</span></th></tr></thead><tbody>{rows.map((row, index) => {
+  return <div className="table-wrap"><table><thead><tr><th>VENDOR</th><th>SUBMISSION ID</th><th>STATUS</th><th>LAST UPDATED</th><th><span className="sr-only">Open</span></th></tr></thead><tbody>{rows.map((row, index) => {
     const id = getId(row) || String(index);
-    return <tr key={id}><td><span className="vendor-cell"><span className="vendor-avatar"><Building2 size={16} /></span><span><b>{getName(row)}</b><small>{String(row.vendor_email ?? row.email ?? "Vendor submission")}</small></span></span></td><td className="mono">{id}</td><td><Badge value={row.status} /></td><td>{dateLabel(String(row.created_at ?? row.updated_at ?? ""))}</td><td><Link className="row-open" to={`/submissions/${encodeURIComponent(id)}`} aria-label={`Open ${getName(row)}`}><ArrowRight size={16} /></Link></td></tr>;
+    return <tr key={id}><td><span className="vendor-cell"><span className="vendor-avatar"><Building2 size={16} /></span><span><b>{getName(row)}</b><small>{String(row.vendor_email ?? row.email ?? "Vendor submission")}</small></span></span></td><td className="mono">{id}</td><td><Badge value={row.status} />{row.is_latest===false && <small className="muted-copy"> Earlier revision</small>}</td><td>{dateLabel(String(row.updated_at ?? row.created_at ?? ""))}</td><td><Link className="row-open" to={`/${row.status==="draft" ? "submit" : "submissions"}/${encodeURIComponent(id)}`} aria-label={`Open ${getName(row)}`}><ArrowRight size={16} /></Link></td></tr>;
   })}</tbody></table></div>;
 }
 
@@ -203,6 +236,7 @@ function HistoryPage() {
   const [error, setError] = useState("");
   const [search, setSearch] = useState("");
   const [status, setStatus] = useState("all");
+  const [allRevisions,setAllRevisions] = useState(false);
   const [availableStatuses, setAvailableStatuses] = useState<string[]>([]);
   const [seeding, setSeeding] = useState(false);
   const [seedMessage, setSeedMessage] = useState("");
@@ -210,12 +244,12 @@ function HistoryPage() {
   const load = useCallback(async () => {
     setLoading(true); setError("");
     try {
-      const rows = await api.submissions({ status: status === "all" ? undefined : status, search: search.trim() || undefined });
+      const rows = await api.submissions({ status: status === "all" ? undefined : status, search: search.trim() || undefined,latestOnly:!allRevisions });
       setSubmissions(rows);
       setAvailableStatuses((previous) => Array.from(new Set([...previous, ...rows.flatMap((row) => row.status ? [row.status] : [])])));
     } catch (err) { setSubmissions([]); setError((err as Error).message); }
     finally { setLoading(false); }
-  }, [search, status]);
+  }, [search, status, allRevisions]);
   useEffect(() => { void load(); }, [load, refresh]);
   const statuses = useMemo(() => Array.from(new Set([
     ...availableStatuses,
@@ -233,17 +267,34 @@ function HistoryPage() {
     {error && <ErrorNotice message={error} retry={() => setRefresh((n) => n + 1)} />}
     {seedMessage && <div className="notice notice-success"><CheckCircle2 size={17} />{seedMessage}</div>}
     <section className="panel">
-      <div className="filter-bar"><label className="search-box"><Search size={17} /><input aria-label="Search submissions" placeholder="Search vendor or submission ID…" value={search} onChange={(e) => setSearch(e.target.value)} /><kbd>⌘ K</kbd></label><label className="select-box"><Filter size={15} /><select aria-label="Filter by status" value={status} onChange={(e) => setStatus(e.target.value)}><option value="all">All statuses</option>{statuses.map((s) => <option key={s} value={s}>{humanize(s)}</option>)}</select><ChevronDown size={14} /></label><button className="icon-button" title="Refresh" onClick={() => setRefresh((n) => n + 1)}><RefreshCw size={16} /></button><span className="result-count">{filtered.length} results</span></div>
+      <div className="filter-bar"><label className="search-box"><Search size={17} /><input aria-label="Search submissions" placeholder="Search vendor or submission ID…" value={search} onChange={(e) => setSearch(e.target.value)} /><kbd>⌘ K</kbd></label><label className="select-box"><Filter size={15} /><select aria-label="Filter by status" value={status} onChange={(e) => setStatus(e.target.value)}><option value="all">All statuses</option>{statuses.map((s) => <option key={s} value={s}>{humanize(s)}</option>)}</select><ChevronDown size={14} /></label><button className="icon-button" title="Refresh" onClick={() => setRefresh((n) => n + 1)}><RefreshCw size={16} /></button><label className="field-check"><input type="checkbox" checked={allRevisions} onChange={e=>setAllRevisions(e.target.checked)}/>All revisions</label><span className="result-count">{filtered.length} results</span></div>
       {error ? null : loading ? <Loading label="Loading submission history…" /> : filtered.length ? <SubmissionTable rows={filtered} /> : <Empty title={submissions.length ? "No matching submissions" : "No submissions yet"} body={submissions.length ? "Try a different search or status filter." : "Create a submission to see it appear here."} action={!submissions.length && <Link to="/submit" className="button button-primary"><Plus size={15} />New submission</Link>} />}
     </section>
   </>;
 }
 
+function NewDraft() {
+  const navigate=useNavigate();
+  const pending=useRef<Promise<Submission>|null>(null);
+  const [error,setError]=useState("");
+  useEffect(()=>{
+    let active=true;
+    pending.current ??= api.createDraft();
+    void pending.current.then(d=>{if(active) navigate(`/submit/${encodeURIComponent(d.id)}`,{replace:true});})
+      .catch(err=>{if(active)setError((err as Error).message);});
+    return ()=>{active=false;};
+  },[navigate]);
+  return error?<ErrorNotice message={error}/>:<Loading label="Creating saved draft…"/>;
+}
+
+function DraftRoute() { const { id }=useParams(); return <SubmissionForm key={id}/>; }
+function RunRoute() { const { id }=useParams(); return <RunView key={id}/>; }
+
 function SubmissionForm() {
   const { id } = useParams();
   const navigate = useNavigate();
-  const [searchParams] = useSearchParams();
-  const resubmitId = id ?? searchParams.get("resubmit") ?? undefined;
+  const resubmitId = id;
+  const [parentId,setParentId]=useState<string|undefined>();
   const [types, setTypes] = useState<DocumentType[]>(defaultDocumentTypes);
   const [typesError, setTypesError] = useState("");
   const [vendorName, setVendorName] = useState("");
@@ -261,6 +312,11 @@ function SubmissionForm() {
   const [declaredMsme, setDeclaredMsme] = useState(false);
   const [files, setFiles] = useState<Record<string, File[]>>({});
   const [existing, setExisting] = useState<SubmissionDocument[]>([]);
+  const [removeIds,setRemoveIds]=useState<string[]>([]);
+  const [dirty,setDirty]=useState(false);
+  const [saving,setSaving]=useState(false);
+  const [savedAt,setSavedAt]=useState("");
+  const savingRef=useRef(false);
   const [loading, setLoading] = useState(Boolean(resubmitId));
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
@@ -296,7 +352,7 @@ function SubmissionForm() {
       }
       mapped[slot] = [...(mapped[slot] ?? []), bulkFiles[i]];
     }
-    setFiles(mapped); setBulkFiles([]); setBulkSuggestions([]); setBulkMapping({}); setBulkError("");
+    setFiles(mapped); setDirty(true); setBulkFiles([]); setBulkSuggestions([]); setBulkMapping({}); setBulkError("");
   };
   useEffect(() => {
     let alive = true;
@@ -307,6 +363,9 @@ function SubmissionForm() {
     }).catch(() => { if (alive) { setTypeWarning(true); setTypesError("Using the standard document list because document requirements could not be loaded."); } });
     if (resubmitId) void api.submission(resubmitId).then((result) => {
       if (!alive) return;
+      if(result.status!=="draft") {navigate(`/submissions/${encodeURIComponent(result.id)}`,{replace:true});return;}
+      setParentId(result.parent_submission_id);
+      setSavedAt(String(result.updated_at??""));
       const metadataValue = result.metadata_json ?? result.metadata;
       let metadata: Record<string, unknown> | undefined;
       if (metadataValue && typeof metadataValue === "object") metadata = metadataValue as Record<string, unknown>;
@@ -321,59 +380,82 @@ function SubmissionForm() {
       setExisting(getDocuments(result));
     }).catch((err) => alive && setError((err as Error).message)).finally(() => alive && setLoading(false));
     return () => { alive = false; };
-  }, [resubmitId]);
+  }, [resubmitId,navigate]);
   const msmeTypes = types.filter((type) => type.id === "udyam_cert" || type.id === "msmed_declaration");
   const msmeDocsTouched = msmeTypes.some((type) => (files[type.id]?.length ?? 0) > 0 || hasDocument(existing, type));
   const requireMsmeDocuments = declaredMsme || msmeDocsTouched;
   const isRequired = (type: DocumentType) => type.required || (requireMsmeDocuments && (type.id === "udyam_cert" || type.id === "msmed_declaration"));
   const requiredCount = types.filter(isRequired).length;
   const completeCount = types.filter((type) => isRequired(type) && ((files[type.id]?.length ?? 0) > 0 || hasDocument(existing, type))).length;
-  const submit = async (event: FormEvent) => {
-    event.preventDefault(); setError("");
-    const missing = types.filter((type) => isRequired(type) && !(files[type.id]?.length) && !hasDocument(existing, type));
-    if (classifying || bulkFiles.length) { setError("Confirm or clear the bulk classification first."); return; }
-    if (missing.length && !allowIncomplete) { setError(`Please attach required documents: ${missing.map((d) => d.name).join(", ")}.`); return; }
-    const data = new FormData();
-    const metadata: SubmissionMetadata = {
-      declaration_source: useVendorForm ? "vendor_form" : "manual",
-      ...(!useVendorForm ? { legal_name_declared: vendorName.trim(), state_declared: stateDeclared.trim(), declared_msme: declaredMsme } : {}),
-      ...(email.trim() ? { contact_email: email.trim() } : {}),
-      ...(resubmitId ? { parent_submission_id: resubmitId } : {}),
-    };
-    data.append("metadata_json", JSON.stringify(metadata));
-    for (const [typeId, selected] of Object.entries(files)) for (const file of selected) {
-      data.append(typeId, file);
-    }
-    setSubmitting(true);
+  const packDraft = () => {
+    const data=new FormData();
+    const metadata:SubmissionMetadata={declaration_source:useVendorForm?"vendor_form":"manual",
+      ...(!useVendorForm?{...(vendorName.trim()?{legal_name_declared:vendorName.trim()} : {}),...(stateDeclared.trim()?{state_declared:stateDeclared.trim()}:{}),declared_msme:declaredMsme}:{}),
+      ...(email.trim()?{contact_email:email.trim()}:{})};
+    data.append("metadata_json",JSON.stringify(metadata));
+    data.append("remove_document_ids_json",JSON.stringify(removeIds));
+    if(savedAt) data.append("expected_updated_at",savedAt);
+    for(const [slot,selected] of Object.entries(files)) for(const file of selected) data.append(slot,file);
+    return data;
+  };
+  const save = async () => {
+    if(!resubmitId || savingRef.current) return false;
+    savingRef.current=true; setSaving(true);setError("");
     try {
-      const result = await api.createSubmission(data);
-      const resultId = getId(result) || resubmitId;
-      if (resultId) navigate(`/submissions/${encodeURIComponent(resultId)}`);
-      else navigate("/history");
-    } catch (err) { setError((err as Error).message); }
-    finally { setSubmitting(false); }
+      await api.saveDraft(resubmitId,packDraft());
+      const updated=await api.submission(resubmitId);
+      setExisting(getDocuments(updated));setFiles({});setRemoveIds([]);setDirty(false);
+      setSavedAt(String(updated.updated_at??new Date().toISOString()));
+      return true;
+    } catch(err) {setError((err as Error).message);return false;}
+    finally {savingRef.current=false;setSaving(false);}
+  };
+  useEffect(()=>{
+    if(!dirty || loading || saving || submitting || classifying || bulkFiles.length) return;
+    const timer=window.setTimeout(()=>void save(),850);
+    return ()=>window.clearTimeout(timer);
+    // Only input changes schedule a save; failures remain visible until edited or manually retried.
+  },[dirty,files,removeIds,vendorName,email,stateDeclared,declaredMsme,useVendorForm,loading,classifying,bulkFiles.length]);
+  useEffect(()=>{
+    const warn=(e:BeforeUnloadEvent)=>{if(dirty || saving){e.preventDefault();e.returnValue="";}};
+    window.addEventListener("beforeunload",warn);return ()=>window.removeEventListener("beforeunload",warn);
+  },[dirty,saving]);
+  const submit=async(event:FormEvent)=>{
+    event.preventDefault();setError("");
+    if(!resubmitId || savingRef.current) return;
+    const missing=types.filter(type=>isRequired(type)&&!files[type.id]?.length&&!hasDocument(existing,type));
+    if(classifying||bulkFiles.length){setError("Confirm or clear the bulk classification first.");return;}
+    if(missing.length&&!allowIncomplete){setError(`Please attach required documents: ${missing.map(d=>d.name).join(", ")}.`);return;}
+    setSubmitting(true);
+    try{
+      if(dirty && !await save()) return;
+      const result=await api.verifyDraft(resubmitId);
+      navigate(`/${result.status==="draft"?"submit":"submissions"}/${encodeURIComponent(result.id)}`);
+    }catch(err){setError((err as Error).message);}
+    finally{setSubmitting(false);}
   };
   if (loading) return <Loading label="Loading submission details…" />;
   return <>
     <div className="back-row"><button className="back-button" onClick={() => navigate(-1)}><ArrowLeft size={16} />Back</button></div>
-    <PageHeading eyebrow={resubmitId ? "SUBMISSION · RESUBMIT" : "NEW VENDOR · SUBMISSION"} title={resubmitId ? "Update vendor documents" : "Start a verification run"} description={resubmitId ? "Replace or add requested files, then send the submission back for checks." : "Upload the completed vendor form and supporting documents to begin onboarding verification."} />
+    <PageHeading eyebrow={parentId ? "VENDOR CASE · REVISION" : "NEW VENDOR · DRAFT"} title={parentId ? "Update saved vendor documents" : "Start a verification run"} description="Your draft and uploaded files are saved to the backend. You can return later from Submissions." action={<Link className="button button-secondary" to="/history">Submission history</Link>} />
     {error && <ErrorNotice message={error} />}
     {typeWarning && <div className="notice notice-warn"><CircleHelp size={17} />{typesError}</div>}
+    <div role="status" className="notice notice-success">{saving?"Saving draft…":dirty?"Unsaved changes":savedAt?`Draft saved · ${dateLabel(savedAt)}`:"Draft created"} {parentId&&<Link className="quiet-link" to={`/submissions/${parentId}`}>Previous verification</Link>}</div>
     <form className="form-layout" onSubmit={(e) => void submit(e)}>
-      <div className="form-main">
+      <fieldset className="form-main draft-fieldset" disabled={saving||submitting}>
         <section className="panel form-panel"><div className="form-section-heading"><span className="section-icon"><Building2 size={17} /></span><div><h2>Vendor details</h2><p>Use the completed vendor form as the source of declared information.</p></div></div>
-          <label className="field field-check"><input type="checkbox" checked={useVendorForm} disabled={Boolean(resubmitId)} onChange={e => setUseVendorForm(e.target.checked)} /><span>Extract vendor declarations from the uploaded form (recommended)</span></label>
+          <label className="field field-check"><input type="checkbox" checked={useVendorForm} disabled={Boolean(parentId)} onChange={e=>{setUseVendorForm(e.target.checked);setDirty(true);}} /><span>Extract vendor declarations from the uploaded form (recommended)</span></label>
           <div className="input-grid">
-            {!useVendorForm && <label className="field"><span>Legal name declared <i>*</i></span><input required value={vendorName} onChange={e => setVendorName(e.target.value)} placeholder="e.g. Acme Services Pvt Ltd" /></label>}
-            <label className="field"><span>Contact email (optional)</span><input type="email" value={email} onChange={e => setEmail(e.target.value)} placeholder="name@company.com" /></label>
-            {!useVendorForm && <><label className="field"><span>State declared <i>*</i></span><input required value={stateDeclared} onChange={e => setStateDeclared(e.target.value)} placeholder="e.g. Maharashtra" /></label><label className="field field-check"><input type="checkbox" checked={declaredMsme} onChange={e => setDeclaredMsme(e.target.checked)} /><span>Vendor declares MSME registration</span></label></>}
+            {!useVendorForm && <label className="field"><span>Legal name declared <i>*</i></span><input required value={vendorName} onChange={e=>{setVendorName(e.target.value);setDirty(true);}} placeholder="e.g. Acme Services Pvt Ltd" /></label>}
+            <label className="field"><span>Contact email (optional)</span><input type="email" value={email} onChange={e=>{setEmail(e.target.value);setDirty(true);}} placeholder="name@company.com" /></label>
+            {!useVendorForm && <><label className="field"><span>State declared <i>*</i></span><input required value={stateDeclared} onChange={e=>{setStateDeclared(e.target.value);setDirty(true);}} placeholder="e.g. Maharashtra" /></label><label className="field field-check"><input type="checkbox" checked={declaredMsme} onChange={e=>{setDeclaredMsme(e.target.checked);setDirty(true);}} /><span>Vendor declares MSME registration</span></label></>}
           </div>
           {useVendorForm && <p className="muted-copy">PAN, GSTIN, CIN, bank information, state and MSME declaration are read from the completed form and independently checked against the supporting documents. Include both MSME documents if applicable.</p>}
           <div className="form-submit-row"><span>Check the configured model before uploading.</span><button type="button" className="button button-secondary" disabled={testingGemini} onClick={() => void testGemini()}>{testingGemini && <LoaderCircle className="spin" size={15} />}{testingGemini ? "Testing…" : "Test Gemini"}</button></div>
           {geminiHealth && <div role="status" className={geminiHealth.ok ? "notice notice-success" : "notice notice-warn"}>{geminiHealth.model && <b>{geminiHealth.model}: </b>}{geminiHealth.message}{geminiHealth.error_code && <small> ({geminiHealth.error_code})</small>}</div>}
         </section>
         <section className="panel form-panel"><div className="form-section-heading"><span className="section-icon"><Upload size={17} /></span><div><h2>Documents</h2><p>PDF, JPG or PNG · You can upload multiple files where specified.</p></div><span className="form-count">{completeCount}/{requiredCount} required</span></div>
-          {!resubmitId && <div className="bulk-ingestion">
+          {!parentId && <div className="bulk-ingestion">
             <div className="bulk-heading"><div><h3>Smart bulk upload</h3><p>Upload several documents at once. Review proposed slots before they are used.</p></div><label className="button button-secondary"><Upload size={15} />Choose files<input type="file" multiple accept=".pdf,.jpg,.jpeg,.png" className="bulk-file-input" disabled={classifying} onChange={e => { void classify(Array.from(e.target.files ?? [])); e.currentTarget.value = ""; }} /></label></div>
             {classifying && <Loading label="Classifying uploaded documents…" />}
             {bulkError && <div className="inline-error">{bulkError}</div>}
@@ -381,17 +463,17 @@ function SubmissionForm() {
               <p className="muted-copy">Check suggested types carefully; uncertain or duplicate assignments need your input. Multi-document PDFs should be split manually.</p><button type="button" className="button button-primary" onClick={applyBulk}>Confirm mapping</button></div>}
             {bulkFiles.length > 0 && !classifying && <button type="button" className="text-button" onClick={() => { setBulkFiles([]); setBulkSuggestions([]); setBulkMapping({}); setBulkError(""); }}>Clear batch</button>}
           </div>}
-          <div className="upload-list">{types.map((type) => <UploadRow key={type.id} type={type} required={isRequired(type)} files={files[type.id] ?? []} existing={existing.filter((doc) => hasDocument([doc], type))} onFiles={(next) => setFiles((old) => ({ ...old, [type.id]: next }))} />)}</div>
+          <div className="upload-list">{types.map((type) => <UploadRow key={type.id} type={type} required={isRequired(type)} files={files[type.id] ?? []} existing={existing.filter((doc) => hasDocument([doc], type))} onFiles={(next)=>{setFiles(old=>({...old,[type.id]:next}));setDirty(true);}} onRemoveExisting={docId=>{setExisting(old=>old.filter(d=>d.id!==docId));setRemoveIds(old=>[...old,docId]);setDirty(true);}} />)}</div>
         </section>
         {completeCount < requiredCount && <label className="field field-check incomplete-option"><input type="checkbox" checked={allowIncomplete} onChange={e => setAllowIncomplete(e.target.checked)} /><span>Submit incomplete package and receive a request for missing documents</span></label>}
-        <div className="form-submit-row"><span><Shield size={14} />Files are sent securely to the verification service.</span><button className="button button-primary" disabled={submitting || classifying || bulkFiles.length > 0}>{submitting ? <LoaderCircle className="spin" size={16} /> : <ArrowRight size={16} />}{submitting ? "Submitting…" : resubmitId ? "Resubmit documents" : "Submit for verification"}</button></div>
-      </div>
+        <div className="form-submit-row"><span><Shield size={14} />Files are sent securely to the verification service.</span><button type="button" className="button button-secondary" onClick={()=>void save()} disabled={!dirty||saving||classifying||bulkFiles.length>0}>Save draft</button><button className="button button-primary" disabled={submitting || saving || classifying || bulkFiles.length > 0}>{submitting ? <LoaderCircle className="spin" size={16} /> : <ArrowRight size={16} />}{submitting ? "Submitting…" : parentId ? "Verify updated documents" : "Submit for verification"}</button></div>
+      </fieldset>
       <aside className="panel form-aside"><span className="aside-shield"><Shield size={20} /></span><h3>Before you submit</h3><p>Clear, current documents help the verification run finish faster. Company details should match across all submitted files.</p><div className="aside-rule" /><div className="aside-key"><span className="required-dot" /><span><b>Required document</b><small>Needed to start verification</small></span></div><div className="aside-key"><span className="optional-dot" /><span><b>Optional document</b><small>Include if it applies to your business</small></span></div><div className="secure-note"><Shield size={14} />Access-controlled verification</div></aside>
     </form>
   </>;
 }
 
-function UploadRow({ type, required, files, existing, onFiles }: { type: DocumentType; required: boolean; files: File[]; existing: SubmissionDocument[]; onFiles: (files: File[]) => void }) {
+function UploadRow({ type, required, files, existing, onFiles,onRemoveExisting }: { type: DocumentType; required: boolean; files: File[]; existing: SubmissionDocument[]; onFiles: (files: File[]) => void;onRemoveExisting?:(id:string)=>void }) {
   const [dragging, setDragging] = useState(false);
   const [uploadError, setUploadError] = useState("");
   const inputId = `upload-${type.id}`;
@@ -404,10 +486,10 @@ function UploadRow({ type, required, files, existing, onFiles }: { type: Documen
   };
   return <div className={`upload-row ${dragging ? "upload-dragging" : ""}`} onDragOver={(e) => { e.preventDefault(); setDragging(true); }} onDragLeave={() => setDragging(false)} onDrop={(e) => { e.preventDefault(); setDragging(false); selectFiles(e.dataTransfer.files); }}>
     <span className="upload-doc-icon"><FileText size={17} /></span><div className="upload-info"><b>{type.name}</b><span>{type.description ?? (type.multiple ? "One or more files" : "One file")}</span>
-      {existing.map((file) => <small key={file.id} className="existing-file"><Check size={12} />Current: {file.filename ?? file.name}</small>)}
+      {existing.map((file) => <small key={file.id} className="existing-file"><Check size={12} />Current: {file.filename ?? file.name}{onRemoveExisting&&<button type="button" aria-label={`Remove saved ${file.filename??file.name}`} onClick={()=>onRemoveExisting(file.id)}><X size={12}/></button>}</small>)}
       {files.map((file, i) => <small className="selected-file" key={`${file.name}-${i}`}><Check size={12} />{file.name}<button type="button" aria-label={`Remove ${file.name}`} onClick={() => onFiles(files.filter((_, index) => index !== i))}><X size={12} /></button></small>)}
       {uploadError && <small className="upload-error">{uploadError}</small>}
-    </div><span className={`requirement ${required ? "requirement-required" : ""}`}>{required ? "REQUIRED" : "OPTIONAL"}</span><label htmlFor={inputId} className="upload-choose">{files.length ? "Replace" : existing.length ? "Add new" : "Choose file"}<input id={inputId} type="file" accept=".pdf,.jpg,.jpeg,.png" multiple={type.multiple} onChange={(e) => { selectFiles(e.target.files); e.currentTarget.value = ""; }} /></label>
+    </div><span className={`requirement ${required ? "requirement-required" : ""}`}>{required ? "REQUIRED" : "OPTIONAL"}</span><label htmlFor={inputId} className="upload-choose">{files.length ? "Replace" : existing.length ? type.multiple ? "Add another" : "Replace" : "Choose file"}<input id={inputId} type="file" accept=".pdf,.jpg,.jpeg,.png" multiple={type.multiple} onChange={(e) => { selectFiles(e.target.files); e.currentTarget.value = ""; }} /></label>
   </div>;
 }
 
@@ -416,6 +498,7 @@ function ResubmitPortal() {
   const [info, setInfo] = useState<ResubmitInfo | null>(null);
   const [files, setFiles] = useState<Record<string, File[]>>({});
   const [result, setResult] = useState<ResubmitResult | null>(null);
+  const [receipt,setReceipt]=useState<{child_submission_id:string;status:string;updated_at:string}|null>(null);
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
@@ -428,12 +511,18 @@ function ResubmitPortal() {
       if (alive) {
         setError((err as Error).message);
         setTokenProblem(classifyResubmitError(err));
+        void api.resubmitReceipt(token).then(value=>{if(alive)setReceipt(value);}).catch(()=>{});
       }
     }).finally(() => {
       if (alive) setLoading(false);
     });
     return () => { alive = false; };
   }, [token]);
+  useEffect(()=>{
+    if(!result && !receipt) return;
+    const poll=()=>void api.resubmitReceipt(token).then(setReceipt).catch(()=>{});
+    poll();const timer=window.setInterval(poll,3000);return ()=>window.clearInterval(timer);
+  },[token,Boolean(result||receipt)]);
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     if (!info) return;
@@ -467,10 +556,10 @@ function ResubmitPortal() {
   return <div className="vendor-portal">
     <header className="vendor-portal-header"><div className="brand"><span className="brand-symbol"><Shield size={19} /></span><span><strong>Zamp</strong><small>SECURE VENDOR PORTAL</small></span></div><span className="portal-secure"><Shield size={14} /> Secure document upload</span></header>
     <main className="vendor-portal-main">
-      {loading ? <section className="panel portal-card"><Loading label="Loading your secure request…" /></section> : result ? <section className="panel portal-card portal-complete">
-        <span className="portal-success-icon"><CheckCircle2 size={24} /></span><div className="eyebrow">DOCUMENTS RECEIVED</div><h1>Thank you, {info?.legal_name ?? "vendor"}</h1><p>{result.message}</p>
-        <div className="portal-result-grid"><div><b>{result.docs_inherited_count}</b><span>documents carried forward</span></div><div><b>{result.docs_reprocessed_count}</b><span>documents sent for review</span></div></div>
-        <div className="notice notice-success"><CheckCircle2 size={17} />Submission #{result.child_submission_id} · {humanize(result.status)}</div>
+      {loading ? <section className="panel portal-card"><Loading label="Loading your secure request…" /></section> : (result || receipt) ? <section className="panel portal-card portal-complete">
+        <span className="portal-success-icon"><CheckCircle2 size={24} /></span><div className="eyebrow">DOCUMENTS RECEIVED</div><h1>Thank you, {info?.legal_name ?? "vendor"}</h1><p>{result?.message??"Your corrected files were saved. You can reopen this link to check verification status."}</p>
+        {result&&<div className="portal-result-grid"><div><b>{result.docs_inherited_count}</b><span>documents carried forward</span></div><div><b>{result.docs_reprocessed_count}</b><span>documents sent for review</span></div></div>}
+        <div className="notice notice-success"><CheckCircle2 size={17} />Submission #{receipt?.child_submission_id??result?.child_submission_id} · {humanize(receipt?.status??result?.status)}</div>
         <p>The onboarding team will contact you with the outcome or any remaining action.</p>
       </section> : !info ? <section className="panel portal-card"><span className="portal-error-icon"><ShieldAlert size={23} /></span><div className="eyebrow">{tokenProblem === "expired" ? "LINK EXPIRED" : tokenProblem === "used" ? "LINK ALREADY USED" : "REQUEST UNAVAILABLE"}</div><h1>{tokenProblem === "expired" ? "This resubmission link has expired" : tokenProblem === "used" ? "This resubmission link has already been used" : "This upload link is unavailable"}</h1><p>{tokenProblem === "expired" ? "The upload window has closed. Please contact your Zamp operations representative for a new link." : tokenProblem === "used" ? "This secure link has already submitted a resubmission. Contact your Zamp operations representative if you need to send another update." : "The link may be invalid or the submission is unavailable. Please contact your Zamp operations representative."}</p>{error && tokenProblem === null && <ErrorNotice message={error} />}</section> : <>
         <div className="eyebrow">SECURE RESUBMISSION · #{info.submission_id}</div><h1 className="portal-title">Update your documents</h1><p className="portal-intro">Hello {info.legal_name}. Upload only the documents requested below. Your existing submission details and other documents will be retained.</p>
@@ -508,6 +597,22 @@ function ResubmitPortal() {
 
 function RunView() {
   const { id = "" } = useParams();
+  const navigate=useNavigate();
+  const [revisionReason,setRevisionReason]=useState("");
+  const [revisionBusy,setRevisionBusy]=useState(false);
+  const [revisionError,setRevisionError]=useState("");
+  const openRevision=async(mode:"replace"|"rerun")=>{
+    if(!revisionReason.trim()){setRevisionError("Enter a reason for the new verification revision.");return;}
+    setRevisionBusy(true);setRevisionError("");
+    try {
+      const next=await api.reopen(id,mode,revisionReason.trim());
+      if(next.status==="draft" && mode==="rerun" && next.reused===false){
+        try {const result=await api.verifyDraft(next.id);navigate(`/submissions/${encodeURIComponent(result.id)}`);}
+        catch {navigate(`/submit/${encodeURIComponent(next.id)}`);}
+      }else navigate(`/${next.status==="draft"?"submit":"submissions"}/${encodeURIComponent(next.id)}`);
+    }catch(err){setRevisionError((err as Error).message);}
+    finally{setRevisionBusy(false);}
+  };
   const [submission, setSubmission] = useState<Submission | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -553,7 +658,11 @@ function RunView() {
     const childId = typeof child === "string" ? child : child.id ?? child.submission_id;
     return childId ? [{ id: String(childId), status: typeof child === "string" ? undefined : child.status }] : [];
   });
-  const canManuallyGenerateLink = ["pending_resubmit", "incomplete"].includes(String(submission?.status ?? "").trim().toLowerCase()) && childIds.length === 0;
+  const isLatest=submission?.is_latest!==false;
+  const state=String(submission?.status??"");
+  const canChange=isLatest && ["needs_review","pending_resubmit","incomplete","rejected","processing_failed"].includes(state);
+  const canRerun=canChange || (isLatest && state==="approved");
+  const canManuallyGenerateLink = isLatest && ["pending_resubmit","incomplete","needs_review","rejected"].includes(state) && childIds.length === 0;
   const canGenerateLink = !!resubmitLink || canManuallyGenerateLink;
   const portalUrl = resubmitLink ? new URL(resubmitLink.url, window.location.origin).toString() : "";
   const createLink = async () => {
@@ -585,13 +694,25 @@ function RunView() {
     <div className="back-row"><Link to="/history" className="back-button"><ArrowLeft size={16} />Submission history</Link><button className="icon-button" title="Refresh run" onClick={refresh}>{refreshing ? <LoaderCircle className="spin" size={16} /> : <RefreshCw size={16} />}</button></div>
     {error && <ErrorNotice message={error} retry={refresh} />}
     {!submission ? <Empty title="Submission unavailable" body="The requested verification run could not be loaded." action={<Link to="/history" className="button button-secondary">Back to history</Link>} /> : <>
-      <div className="run-heading"><div><div className="eyebrow">LIVE VERIFICATION RUN</div><h1>{getName(submission)}</h1><p><span className="mono">#{getId(submission) || id}</span><span className="dot-separator">·</span>Started {dateLabel(String(submission.created_at ?? ""))}</p></div><div className="run-heading-actions"><Badge value={submission.status} /><button className="button button-secondary" onClick={() => setOverrideOpen(true)} disabled={submission.status === "processing" || (submission.run_events ?? []).some(event => event.status === "running")}><ArrowDownUp size={15} />Reviewer decision</button>{submission.status !== "processing" && <Link className="button button-secondary" to={`/submit/${encodeURIComponent(id)}`}><RefreshCw size={15} />Resubmit internally</Link>}</div></div>
+      <div className="run-heading"><div><div className="eyebrow">LIVE VERIFICATION RUN</div><h1>{getName(submission)}</h1><p><span className="mono">#{getId(submission) || id}</span><span className="dot-separator">·</span>Started {dateLabel(String(submission.created_at ?? ""))}</p></div><div className="run-heading-actions"><Badge value={submission.status} /><button className="button button-secondary" onClick={() => setOverrideOpen(true)} disabled={!isLatest || ["processing","processing_failed","draft","duplicate_candidate"].includes(state) || (submission.run_events ?? []).some(event => event.status === "running")}><ArrowDownUp size={15} />Reviewer decision</button>{state==="draft"&&<Link className="button button-primary" to={`/submit/${encodeURIComponent(id)}`}>Resume draft</Link>}</div></div>
+      {!isLatest&&submission.latest_submission_id && <div className="notice notice-warn">This is a historical verification revision. <Link to={`/${submission.latest_status==="draft"?"submit":"submissions"}/${encodeURIComponent(submission.latest_submission_id)}`}>Open current case ({humanize(submission.latest_status)}) <ArrowRight size={14}/></Link></div>}
+      {state==="duplicate_candidate" && <section className="panel form-panel"><h2>Existing vendor detected</h2><p>This application has not registered another vendor. Open the existing case and continue according to its status. Matching information is a potential duplicate, not permission to merge records.</p>
+        {(submission.duplicate_candidates??[]).map(candidate=><div className="stage-row" key={candidate.case_id}><Badge value={candidate.status}/><div><b>Case {candidate.case_id}</b><small>{candidate.reasons.map(humanize).join(" · ")}</small></div><Link className="button button-secondary" to={`/${candidate.status==="draft"?"submit":"submissions"}/${encodeURIComponent(candidate.submission_id)}`}>{candidate.status==="approved"?"View existing approved vendor":candidate.status==="processing"?"View current progress":candidate.status==="draft"?"Resume draft":"Open existing case"}</Link></div>)}
+      </section>}
+      {(canChange||canRerun) && <section className="panel form-panel lifecycle-panel">
+        <div className="panel-heading"><div><h2>Continue vendor case</h2><p>Each new verification is retained as a revision of case {submission.case_id??id}.</p></div></div>
+        <p>{state==="approved"?"This vendor is already approved. Re-verification is an explicit reviewer action, not a new registration.":state==="rejected"?"An authorized reviewer can reopen the rejected case with a recorded reason.":"Replace individual documents or rerun verification using the files already on record."}</p>
+        <label className="field"><span>Reason for correction or re-verification</span><input value={revisionReason} onChange={e=>setRevisionReason(e.target.value)} placeholder="e.g. Updated bank signature or retest extraction"/></label>
+        {revisionError&&<ErrorNotice message={revisionError}/>}
+        <div className="form-submit-row">{canChange&&<button type="button" className="button button-secondary" disabled={revisionBusy} onClick={()=>void openRevision("replace")}><Upload size={15}/>{state==="rejected"?"Reopen rejected case":"Replace documents"}</button>}{canRerun&&<button type="button" className="button button-primary" disabled={revisionBusy} onClick={()=>void openRevision("rerun")}><RefreshCw size={15}/>{revisionBusy?"Opening…":"Rerun verification"}</button>}</div>
+        <p className="muted-copy">Replacement reuses unchanged extracted evidence. Rerun reads all saved files again (bypasses extraction cache).</p>
+      </section>}
       {aopDraftId && <div className="notice notice-success"><CheckCircle2 size={16} />Verified aliases were saved as a DRAFT AOP proposal. The active policy is unchanged until the proposal is merged. <Link to={`/aop#${encodeURIComponent(aopDraftId)}`}>Review proposal <ArrowRight size={13} /></Link></div>}
       {metadata.declaration_source === "vendor_form" && <section className="panel form-panel"><div className="panel-heading"><div><h2>Vendor form declarations</h2><p>Read from the completed form, not copied from supporting evidence.</p></div></div><details className="extraction-detail"><summary>View extracted declarations and provenance</summary><pre>{JSON.stringify(Object.fromEntries(Object.entries(metadata).filter(([key]) => ["legal_name", "pan", "gstins", "cin", "ifsc", "account_number", "bank_holder", "state_declared", "is_msme", "udyam_number", "entity_type", "declaration_provenance"].includes(key))), null, 2)}</pre></details></section>}
       <section className="panel live-stages">
         <div className="panel-heading"><div><h2>Execution timeline</h2><p>Committed backend events · refreshed every second</p></div><Badge value={submission.status} /></div>
         {(submission.run_events ?? []).length ? <div className="stage-list">{submission.run_events!.map(event => <div className="stage-row" key={event.id}><span className={`check-status ${statusTone(event.status)}`}>{event.status === "running" ? <LoaderCircle size={16} className="spin" /> : event.status === "failed" ? <X size={16} /> : <Check size={16} />}</span><div><b>{humanize(event.stage)}</b><p>{event.message}</p><small>{dateLabel(event.started_at)}{event.duration_ms != null && ` · ${(event.duration_ms / 1000).toFixed(2)}s`}</small></div><Badge value={event.status} /></div>)}</div> : <p className="muted-copy">No live events recorded for this run.</p>}
-        {submission.status === "processing_failed" && <div className="notice notice-warn">Verification was interrupted or failed. Start a new run; no automatic approval was made.</div>}
+        {submission.status === "processing_failed" && <div className="notice notice-warn">Verification was interrupted or failed. Reopen or rerun this case using its saved documents; no automatic approval was made.</div>}
       </section>
       {submission.exception_report && submission.exception_report.issues.length > 0 && <section className="panel exception-panel">
         <div className="panel-heading"><div><h2>Exception resolution</h2><p>Advisory suggestions · deterministic checks remain authoritative</p></div><Badge value={submission.exception_report.source} /></div>

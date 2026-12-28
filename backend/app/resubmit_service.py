@@ -122,7 +122,9 @@ def derive_flagged_slots(database_path: Path, submission_id: str) -> tuple[list[
     for check in checks:
         code = str(check.get("check_code") or check.get("code") or "")
         if check.get("status") != "fail":
-            continue
+            if check.get("status") != "review" or not (code.startswith(("evidence_fields_missing_", "form_declarations_missing",
+                 "classification_")) or code.endswith(("_signature_present","_stamp_present")) or code == "cancelled_cheque_mark"):
+                continue
         evidence = check.get("evidence") or {}
         if code == "required_documents":
             for slot in evidence.get("missing_slots", []):
@@ -162,13 +164,13 @@ def create_resubmit_link(
         ).fetchone()
         if not submission:
             raise KeyError(submission_id)
-        allowed_statuses = {"pending_resubmit", "incomplete"}
+        allowed_statuses = {"pending_resubmit", "incomplete", "needs_review"}
         if allow_correctable_rejected:
             allowed_statuses.add("rejected")
-        if connection.execute("SELECT 1 FROM submissions WHERE parent_submission_id=? AND status NOT IN ('processing_failed')", (submission_id,)).fetchone():
+        if connection.execute("SELECT 1 FROM submissions WHERE parent_submission_id=? AND status NOT IN ('duplicate_candidate')", (submission_id,)).fetchone():
             raise ValueError("A newer submission exists; review the latest child instead")
         if submission["status"].casefold() not in allowed_statuses:
-            raise ValueError("A scoped resubmission link requires a PENDING_RESUBMIT submission")
+            raise ValueError("A scoped resubmission link requires a submission awaiting document corrections")
         if reuse_active:
             existing = connection.execute("SELECT * FROM resubmit_tokens WHERE submission_id=? AND status='ACTIVE' AND expires_at>?",
                                           (submission_id, created_at)).fetchone()
@@ -319,6 +321,10 @@ async def process_resubmission(
         ).fetchone()
         if not parent:
             raise ResubmitTokenError(404, "Parent submission was not found")
+        if parent["status"] not in {"pending_resubmit","incomplete","needs_review","rejected"}:
+            raise ResubmitTokenError(409,"This submission is no longer awaiting corrections")
+        if not child_id and connection.execute("SELECT 1 FROM submissions WHERE parent_submission_id=? AND status NOT IN ('duplicate_candidate')",(parent["id"],)).fetchone():
+            raise ResubmitTokenError(409,"A newer revision already exists")
         if not child_id and connection.execute("SELECT 1 FROM submissions WHERE parent_submission_id=? AND status='processing'", (token_row["submission_id"],)).fetchone():
             raise ResubmitTokenError(409, "A resubmission is already being verified")
         parent_documents = connection.execute(

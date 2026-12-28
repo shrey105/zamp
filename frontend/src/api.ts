@@ -114,6 +114,12 @@ export interface Submission {
   audit_trail?: AuditEntry[];
   audit?: AuditEntry[];
   parent_submission_id?: string;
+  case_id?: string;
+  latest_submission_id?: string;
+  latest_status?: string;
+  is_latest?: boolean;
+  reused?: boolean;
+  duplicate_candidates?: {case_id: string; submission_id: string; status: string; reasons: string[]}[];
   child_submission_ids?: string[];
   children?: Array<string | { id?: string; submission_id?: string; status?: string }>;
   active_resubmit_link?: ResubmitLink | null;
@@ -282,6 +288,9 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       detail = String(parsed.detail ?? parsed.message ?? body);
     } catch {
       // Keep the response text when it is not JSON.
+    }
+    if (response.status === 401 && !path.startsWith("/auth/") && !path.startsWith("/resubmit/")) {
+      window.dispatchEvent(new Event("zamp-auth-required"));
     }
     throw new ApiError(detail || `Request failed (${response.status})`, response.status);
   }
@@ -765,18 +774,38 @@ function normalizeDemoSeed(value: unknown): DemoSeedResult {
 }
 
 export const api = {
+  session: () => request<{authenticated:boolean;configured:boolean}>("/auth/session"),
+  login: (password:string) => request<{authenticated:boolean;configured:boolean}>("/auth/login", {method:"POST",body:JSON.stringify({password})}),
+  logout: () => request<{authenticated:boolean}>("/auth/logout", {method:"POST"}),
+  async createDraft(): Promise<Submission> { return normalizeSubmission(await request<unknown>("/submissions/drafts",{method:"POST"})); },
+  async saveDraft(id:string, data:FormData): Promise<Submission> {
+    return normalizeSubmission(await request<unknown>(`/submissions/${encodeURIComponent(id)}/draft`,{method:"PUT",body:data}));
+  },
+  async reopen(id:string, mode:"replace"|"rerun", reason:string): Promise<Submission> {
+    return normalizeSubmission(await request<unknown>(`/submissions/${encodeURIComponent(id)}/reopen`,{method:"POST",body:JSON.stringify({mode,reason})}));
+  },
+  async verifyDraft(id:string): Promise<Submission> {
+    return normalizeSubmission(await request<unknown>(`/submissions/${encodeURIComponent(id)}/verify`,{method:"POST"}));
+  },
+  resubmitReceipt: (token:string) => request<{child_submission_id:string;status:string;updated_at:string}>(`/resubmit/${encodeURIComponent(token)}/receipt`),
+
   async documentTypes(): Promise<DocumentType[]> {
     const value = await request<unknown>("/doc-types");
     return normalizeDocumentTypes(value);
   },
-  async submissions(filters: { status?: string; search?: string } = {}): Promise<Submission[]> {
-    const params = new URLSearchParams();
-    if (filters.status) params.set("status", filters.status);
-    if (filters.search) params.set("search", filters.search);
-    const encoded = params.toString();
-    const query = encoded ? `?${encoded}` : "";
-    const value = await request<unknown>(`/submissions${query}`);
-    return unwrapList<unknown>(value, ["submissions", "items", "results"]).map((item) => normalizeSubmission(item));
+  async submissions(filters: { status?: string; search?: string; latestOnly?: boolean } = {}): Promise<Submission[]> {
+    const params = new URLSearchParams({limit:"200"});
+    if (filters.status) params.set("status",filters.status);
+    if (filters.search) params.set("search",filters.search);
+    if (filters.latestOnly) params.set("latest_only","true");
+    const rows: Submission[] = [];
+    for (let offset=0;;offset+=200) {
+      params.set("offset",String(offset));
+      const value = await request<{items:unknown[];total:number}>(`/submissions?${params}`);
+      rows.push(...value.items.map(row=>normalizeSubmission(row)));
+      if (!value.items.length || rows.length>=value.total) break;
+    }
+    return rows;
   },
   async submission(id: string): Promise<Submission> {
     const value = await request<unknown>(`/submissions/${encodeURIComponent(id)}`);

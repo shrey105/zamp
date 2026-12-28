@@ -48,6 +48,8 @@ class Settings:
     smtp_password: str = ""
     smtp_from: str = ""
     operations_email: str = ""
+    reviewer_password: str = ""
+    reviewer_cookie_secure: bool = False
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -69,4 +71,6 @@ class Settings:
             smtp_password=os.getenv("SMTP_PASSWORD", ""),
             smtp_from=os.getenv("SMTP_FROM", "").strip(),
             operations_email=os.getenv("OPERATIONS_EMAIL", "").strip(),
+            reviewer_password=os.getenv("REVIEWER_PASSWORD", "").strip(),
+            reviewer_cookie_secure=os.getenv("REVIEWER_COOKIE_SECURE", "false").lower() in {"true", "1", "yes"},
         )

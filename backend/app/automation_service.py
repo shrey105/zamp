@@ -191,7 +191,7 @@ async def notify_decision(config, submission_id, *, report=None):
     with connect(config.database_path) as conn:
         row = conn.execute("SELECT * FROM submissions WHERE id=?", (submission_id,)).fetchone()
         existing_child = conn.execute("SELECT 1 FROM submissions WHERE parent_submission_id=? AND status NOT IN ('processing_failed') LIMIT 1", (submission_id,)).fetchone()
-    if not row or row["status"] in {"processing", "processing_failed"} or existing_child:
+    if not row or row["status"] in {"processing", "processing_failed", "draft", "duplicate_candidate"} or existing_child:
         return
     metadata = json.loads(row["metadata_json"])
     recipient = metadata.get("contact_email") or ""
@@ -235,6 +235,10 @@ async def notify_decision(config, submission_id, *, report=None):
 async def complete_automation(config, submission_id, *, live=False):
     from contextlib import nullcontext
     events = RunEvents(config.database_path, submission_id)
+    with connect(config.database_path) as connection:
+        row = connection.execute("SELECT status FROM submissions WHERE id=?", (submission_id,)).fetchone()
+    if not row or row["status"] in {"draft","duplicate_candidate","processing","processing_failed"}:
+        return
     try:
         with (events.stage("exception_resolution", "Preparing evidence-based exception report") if live else nullcontext({})) as event:
             report = await build_exception_report(config, submission_id)

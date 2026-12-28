@@ -8,7 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Generator
 
-from fastapi.testclient import TestClient
+from backend.tests.auth_helpers import ReviewerClient as TestClient, TEST_PASSWORD
 from pypdf import PdfWriter
 
 from backend.app.config import Settings
@@ -34,6 +34,7 @@ def temporary_workspace() -> Generator[Path, None, None]:
 
 def make_settings(directory: Path) -> Settings:
     return Settings(
+        reviewer_password=TEST_PASSWORD,
         mock_mode=True,
         gemini_review_enabled=True,
         gemini_api_key="",

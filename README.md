@@ -20,6 +20,8 @@ python -m pip install -r backend\requirements.txt
 Copy-Item backend\.env.example backend\.env
 ```
 
+Before running the backend, set `REVIEWER_PASSWORD` in `backend/.env` to a unique password of at least 12 characters. Sign in with that password in the browser. Do not commit it or reuse the Gemini API key.
+
 If PowerShell blocks virtual-environment activation, run `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` in that terminal, then activate again.
 
 In a second PowerShell terminal, install the frontend dependencies:
@@ -70,7 +72,7 @@ The Gemini integration is optional; deterministic validation remains authoritati
 
 ## MVP limitations
 
-This prototype has no authentication or antivirus scanning. Keep it bound to localhost and do not expose it to an untrusted network. Live Gemini document extraction and AOP drafting are optional; mock mode is the default.
+The reviewer workspace requires a locally configured password and a persistent, expiring HTTP-only session cookie; vendor resubmission links grant only scoped access. This is a shared reviewer account, not production-grade per-user identity, RBAC, or antivirus scanning. Keep it bound to localhost and do not expose it to an untrusted network. Live Gemini document extraction and AOP drafting are optional; mock mode is the default.
 
 ## Tests
 
@@ -105,7 +107,7 @@ The extraction service checks PAN, GSTIN, CIN, Udyam, IFSC and account-number ev
 
 ### Vendor communications and follow-ups
 
-Default `EMAIL_DELIVERY=outbox` records notifications as **simulated**, including with live Gemini. No email leaves the application. The outbox shows the recipient, subject, body and explicit delivery status. For local SMTP staging only, set `MOCK_MODE=false`, `EMAIL_DELIVERY=smtp`, `PUBLIC_APP_URL` to a reachable HTTPS URL, `SMTP_HOST`, `SMTP_PORT` (STARTTLS), `SMTP_FROM` and optional login credentials. Set `OPERATIONS_EMAIL` for escalation. Do not expose this unauthenticated MVP publicly or send actual vendor data without adding access controls, consent, and an approved transport.
+Default `EMAIL_DELIVERY=outbox` records notifications as **simulated**, including with live Gemini. No email leaves the application. The outbox shows the recipient, subject, body and explicit delivery status. For local SMTP staging only, set `MOCK_MODE=false`, `EMAIL_DELIVERY=smtp`, `PUBLIC_APP_URL` to a reachable HTTPS URL, `SMTP_HOST`, `SMTP_PORT` (STARTTLS), `SMTP_FROM` and optional login credentials. Set `OPERATIONS_EMAIL` for escalation. Do not expose this local shared-reviewer MVP publicly or send actual vendor data without adding access controls, consent, and an approved transport.
 
 An in-process worker checks the outbox and outstanding active tokens every minute while the server is running. It records one reminder after 48 hours and one escalation after five days if no child has been submitted. Duplicate notifications of the same decision/type are suppressed per submission. Simulated or successfully sent initial notices are eligible; no recipient, SMTP failure or unknown delivery is explicitly recorded instead of claiming delivery. The workflow does not automatically resend on an ambiguous SMTP outcome.
 
@@ -113,8 +115,8 @@ An in-process worker checks the outbox and outstanding active tokens every minut
 
 - No LangGraph dependency is needed: the workflow uses typed FastAPI services, bounded conditional retry loops, and human-controlled AOP changes.
 - `POST /api/ingestion/classify` returns suggestions; documents must still pass normal validation/extraction during submission. Mixed-document PDFs need manual splitting; AI slot suggestions are not accepted as verification.
-- The frontend uses `POST /api/submissions?live=true` and `POST /api/resubmit/{token}?live=true` for async processing. Existing synchronous clients retain their original API behavior.
-- SQLite stores `run_events`, `exception_reports`, and `vendor_messages`. The initial and scoped live jobs use FastAPI background tasks in one process, not a durable distributed queue. If the process restarts during a run, it marks the job interrupted and does not claim completion; upload again to retry. Keep one server worker for this MVP.
+- The frontend creates and saves a persistent draft, then starts asynchronous verification using `POST /api/submissions/{id}/verify`. Scoped uploads use `POST /api/resubmit/{token}?live=true`. The earlier submission API remains available to authenticated reviewers.
+- SQLite stores `run_events`, `exception_reports`, and `vendor_messages`. The initial and scoped live jobs use FastAPI background tasks in one process, not a durable distributed queue. If the process restarts during a run, it marks the job interrupted and does not claim completion. Saved draft/revision files remain available for a reviewer to reopen and rerun; older legacy runs that never persisted their inputs may still need the missing files. Keep one server worker for this MVP.
 - Live Gemini and SMTP need your own credentials. Tests exercise mocked model outputs, not real provider accuracy or mail delivery. Production use still requires authentication, access-controlled storage, malware scanning, consent, reliable queueing, and delivery reconciliation.
 
 ### Testing live document ingestion
@@ -124,7 +126,7 @@ An in-process worker checks the outbox and outstanding active tokens every minut
 3. Leave **Extract vendor declarations from the uploaded form** enabled and upload the completed CBRE vendor form and supporting files separately. The form is the independent source of declared details; supporting files are checked against it. The contact email is optional. In the result, expand **Vendor form declarations** and read the execution timeline.
 4. HTTP errors, incomplete responses, and malformed model output are reported explicitly; unavailable evidence produces reviewer attention rather than fabricated identifier mismatches. No model fallback or transport retry is performed. The existing bounded targeted field re-reading is retained. Document extraction still uses 400 output tokens; AOP drafting remains at 1200. The new prompt version ignores old extraction cache results, and uncertain/incomplete responses are not cached.
 
-For repeated local tests of the same synthetic vendor, choose a fresh isolated database and upload directory rather than deleting earlier records or disabling duplicate checks. For example, add these lines to `backend/.env` (replace any existing entries), then restart the backend:
+For ordinary repeated tests, reopen the existing vendor case from **Submissions**, then use **Rerun verification**; no new PDFs, database reset, or duplicate-rule bypass is necessary. Use isolated database/upload paths only when you deliberately need an independent clean test workspace. For example, add these lines to `backend/.env` (replace any existing entries), then restart the backend:
 
 ```dotenv
 DATABASE_PATH=backend/data/test-run-01.sqlite3
@@ -132,3 +134,14 @@ UPLOAD_DIR=backend/uploads/test-run-01
 ```
 
 Use a new suffix for another independent test. Remove these overrides to return to the normal database. Existing submissions are not reprocessed automatically.
+
+
+## Vendor case lifecycle
+
+- **New submission** immediately creates a SQLite-backed draft. Confirmed file selections and metadata changes autosave (wait for “Draft saved”; **Save draft** also saves explicitly). Unconfirmed bulk mappings and in-flight edits are not yet stored. Reopen drafts via **Submissions** or the saved URL.
+- **Submissions** defaults to the latest revision of each case. Search by vendor name, PAN, contact email, or run ID. **All revisions** shows earlier decisions and documents. Use the same DATABASE_PATH and UPLOAD_DIR in every browser/terminal; reopening in another browser requires sign-in, not a new submission.
+- **Replace documents** creates a draft revision of the same case, preserving the original run and file references. Remove or replace a specific saved file; new GST certificates are appended unless an existing one is explicitly removed. Verify the revision. Unchanged readable evidence is reused, not sent to Gemini again.
+- **Rerun verification** creates a revision using all files already saved and explicitly bypasses the extraction cache. It never retries API transport failures automatically and does not change token budgets. Reopening interrupted and rejected cases requires the reviewer to record a reason. Approved cases are locked against ordinary replacement but authorized reviewers may explicitly rerun verification.
+- Exact vendor-form hashes identify existing unfinished or completed cases before Gemini is called; after extraction, matching structurally valid PANs also flag candidate cases. A new matching application is retained as a **duplicate candidate**, excluded from vendor registration/normal cross-vendor checks, and shows the current matching case/status. No automatic merging or disclosure to unauthorized applicants occurs. If older versions of the application already created separate historical duplicate cases, those remain intact and can still trigger genuine duplicate checks; reviewers must review them rather than silently merge/delete them.
+- The browser session uses a random cookie (HTTP-only, SameSite-Strict, seven-day expiry); only its hash and a credential-binding value are stored. Changing REVIEWER_PASSWORD invalidates old sessions. Use REVIEWER_COOKIE_SECURE=true for HTTPS only. Vendor tokens remain single-use for uploading their requested slots and can retrieve a limited status receipt until expiry, never reviewer records. Restarting the backend marks interrupted runs as failed while retaining saved inputs.
+- This is a localhost MVP, not separate named reviewer accounts or multi-tenant authorization. Production use requires HTTPS, individual reviewer identity/roles, per-tenant access, security review and stronger operational controls.
