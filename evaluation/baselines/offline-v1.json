@@ -1,0 +1,556 @@
+{
+  "metadata": {
+    "dataset_version": "vendor-onboarding-v1",
+    "dataset_fingerprint": "f20f4166bd294d81b61a258b57288b6f7927001ab4dab4128919fd150ff267da",
+    "mode": "offline",
+    "model": null,
+    "prompt_version": "submission-stage2-generate-content-v4",
+    "git_revision": "cf1daac1ba257f426c91118128632a15c785b8e9",
+    "git_dirty": true,
+    "timestamp_utc": "2026-12-29T09:44:41.607660+00:00",
+    "selected_cases": [
+      "TC_001",
+      "TC_002",
+      "TC_003",
+      "TC_004",
+      "TC_005",
+      "TC_006",
+      "TC_007",
+      "TC_008",
+      "TC_009",
+      "TC_010",
+      "TC_011",
+      "TC_012",
+      "TC_013",
+      "TC_014",
+      "TC_015",
+      "TC_016",
+      "TC_017",
+      "TC_018",
+      "TC_019",
+      "TC_020"
+    ],
+    "bulk": false,
+    "expected_verification_steps": 23,
+    "security_limits": {
+      "max_upload_bytes": 10485760,
+      "max_pdf_pages": 100,
+      "max_image_pixels": 20000000
+    },
+    "policy": "fresh database, application default AOP; no real email; synthetic inputs only"
+  },
+  "cases": {
+    "passed": 18,
+    "total": 20,
+    "execution_errors": 0
+  },
+  "verification_steps": {
+    "completed": 23,
+    "planned": 23
+  },
+  "metrics": {
+    "case_pass_rate": {
+      "correct": 18,
+      "total": 20,
+      "rate": 0.9
+    },
+    "deterministic_decisions": {
+      "correct": 22,
+      "total": 23,
+      "rate": 0.956522
+    },
+    "deterministic_checks": {
+      "correct": 742,
+      "total": 743,
+      "rate": 0.998654
+    },
+    "end_to_end_decisions": {
+      "correct": 22,
+      "total": 23,
+      "rate": 0.956522
+    },
+    "end_to_end_checks": {
+      "correct": 742,
+      "total": 743,
+      "rate": 0.998654
+    },
+    "exception_resolution": {
+      "correct": 82,
+      "total": 84,
+      "rate": 0.97619
+    },
+    "workflow_assertions": {
+      "correct": 111,
+      "total": 111,
+      "rate": 1.0
+    },
+    "critical_mismatch_detection": {
+      "correct": 9,
+      "total": 9,
+      "rate": 1.0
+    },
+    "false_rejection_rate": {
+      "numerator": 0,
+      "denominator": 9,
+      "rate": 0.0
+    },
+    "unnecessary_review_rate": {
+      "numerator": 1,
+      "denominator": 9,
+      "rate": 0.111111
+    },
+    "nonapproval_rate_for_valid": {
+      "numerator": 1,
+      "denominator": 9,
+      "rate": 0.111111
+    },
+    "unsafe_approval_rate": {
+      "numerator": 0,
+      "denominator": 14,
+      "rate": 0.0
+    },
+    "live_classification": null,
+    "live_readable_field_extraction": null,
+    "live_critical_field_extraction": null,
+    "live_unreadable_or_absent_field_handling": null,
+    "live_signature_stamp_cheque_signals": null,
+    "live_bulk_classification": null
+  },
+  "performance": {
+    "mean_verification_seconds": 0.041,
+    "median_verification_seconds": 0.039,
+    "total_case_seconds": 3.777,
+    "provider_http_requests": 0,
+    "provider_requests_per_case": 0.0,
+    "provider_http_failures": 0,
+    "provider_requests_by_endpoint": {},
+    "observed_input_tokens": null,
+    "observed_output_tokens": null,
+    "input_token_usage_response_count": 0,
+    "output_token_usage_response_count": 0,
+    "extraction_diagnostics": {},
+    "advisory_issues": 18,
+    "advisory_issues_with_ai_suggestion": 0
+  },
+  "rule_coverage": {
+    "labelled_check_targets": [
+      "account_number_format",
+      "bank_certificate_signature_present",
+      "bank_certificate_stamp_present",
+      "bank_holder_match",
+      "cancelled_cheque_mark",
+      "cbre_vendor_form_signature_present",
+      "cbre_vendor_form_stamp_present",
+      "cin_format",
+      "classification@company_pan",
+      "cross_vendor_account",
+      "cross_vendor_pan",
+      "document_account_match@bank_certificate",
+      "document_account_match@cancelled_cheque",
+      "document_cin_match@coi",
+      "document_gstin_match@gst_cert",
+      "document_gstin_match@gst_cert_2",
+      "document_ifsc_match@bank_certificate",
+      "document_ifsc_match@cancelled_cheque",
+      "document_pan_match@company_pan",
+      "document_udyam_match@udyam_cert",
+      "duplicate_document_content",
+      "evidence_cin_format@coi",
+      "evidence_fields_missing@company_pan",
+      "evidence_gstin_format@gst_cert",
+      "gstin_declared_state_1",
+      "gstin_declared_state_2",
+      "gstin_mod36_1",
+      "gstin_mod36_2",
+      "gstin_pan_link_1",
+      "gstin_pan_link_2",
+      "gstin_present",
+      "gstin_retry_budget",
+      "gstin_state_1",
+      "gstin_state_2",
+      "identity_name_match",
+      "ifsc_format",
+      "legal_name_present",
+      "near_duplicate_vendor_name",
+      "pan_format",
+      "required_documents",
+      "signed_agreement_signature_present",
+      "signed_agreement_stamp_present",
+      "udyam_format"
+    ],
+    "count": 43,
+    "note": "Counts explicitly labelled stable check targets, not every possible AOP branch."
+  },
+  "case_summaries": [
+    {
+      "id": "TC_001",
+      "group": "valid",
+      "description": "Complete non-MSME vendor",
+      "passed": true,
+      "error": null,
+      "decision_sequence": [
+        {
+          "target": "decision",
+          "expected": "approved",
+          "actual": "approved",
+          "correct": true
+        }
+      ],
+      "failed_targets": []
+    },
+    {
+      "id": "TC_002",
+      "group": "valid",
+      "description": "Complete MSME vendor with both conditional documents",
+      "passed": true,
+      "error": null,
+      "decision_sequence": [
+        {
+          "target": "decision",
+          "expected": "approved",
+          "actual": "approved",
+          "correct": true
+        }
+      ],
+      "failed_targets": []
+    },
+    {
+      "id": "TC_003",
+      "group": "valid",
+      "description": "Two GST registrations in the same declared state",
+      "passed": true,
+      "error": null,
+      "decision_sequence": [
+        {
+          "target": "decision",
+          "expected": "approved",
+          "actual": "approved",
+          "correct": true
+        }
+      ],
+      "failed_targets": []
+    },
+    {
+      "id": "TC_004",
+      "group": "missing",
+      "description": "Bank confirmation letter missing",
+      "passed": true,
+      "error": null,
+      "decision_sequence": [
+        {
+          "target": "decision",
+          "expected": "incomplete",
+          "actual": "incomplete",
+          "correct": true
+        }
+      ],
+      "failed_targets": []
+    },
+    {
+      "id": "TC_005",
+      "group": "missing",
+      "description": "Declared MSME but declaration missing",
+      "passed": true,
+      "error": null,
+      "decision_sequence": [
+        {
+          "target": "decision",
+          "expected": "incomplete",
+          "actual": "incomplete",
+          "correct": true
+        }
+      ],
+      "failed_targets": []
+    },
+    {
+      "id": "TC_006",
+      "group": "statutory",
+      "description": "Different but format-valid PAN on supporting card",
+      "passed": true,
+      "error": null,
+      "decision_sequence": [
+        {
+          "target": "decision",
+          "expected": "rejected",
+          "actual": "rejected",
+          "correct": true
+        }
+      ],
+      "failed_targets": []
+    },
+    {
+      "id": "TC_007",
+      "group": "statutory",
+      "description": "Invalid GSTIN checksum in form and certificate",
+      "passed": true,
+      "error": null,
+      "decision_sequence": [
+        {
+          "target": "decision",
+          "expected": "rejected",
+          "actual": "rejected",
+          "correct": true
+        }
+      ],
+      "failed_targets": []
+    },
+    {
+      "id": "TC_008",
+      "group": "statutory",
+      "description": "Malformed CIN on incorporation certificate",
+      "passed": true,
+      "error": null,
+      "decision_sequence": [
+        {
+          "target": "decision",
+          "expected": "rejected",
+          "actual": "rejected",
+          "correct": true
+        }
+      ],
+      "failed_targets": []
+    },
+    {
+      "id": "TC_009",
+      "group": "banking",
+      "description": "Different account number on bank letter",
+      "passed": true,
+      "error": null,
+      "decision_sequence": [
+        {
+          "target": "decision",
+          "expected": "rejected",
+          "actual": "rejected",
+          "correct": true
+        }
+      ],
+      "failed_targets": []
+    },
+    {
+      "id": "TC_010",
+      "group": "banking",
+      "description": "Different IFSC on cancelled cheque",
+      "passed": true,
+      "error": null,
+      "decision_sequence": [
+        {
+          "target": "decision",
+          "expected": "rejected",
+          "actual": "rejected",
+          "correct": true
+        }
+      ],
+      "failed_targets": []
+    },
+    {
+      "id": "TC_011",
+      "group": "identity",
+      "description": "Case and punctuation only: same legal identity",
+      "passed": true,
+      "error": null,
+      "decision_sequence": [
+        {
+          "target": "decision",
+          "expected": "approved",
+          "actual": "approved",
+          "correct": true
+        }
+      ],
+      "failed_targets": []
+    },
+    {
+      "id": "TC_012",
+      "group": "identity",
+      "description": "Private Limited vs Pvt. Ltd. (legitimate abbreviation)",
+      "passed": false,
+      "error": null,
+      "decision_sequence": [
+        {
+          "target": "decision",
+          "expected": "approved",
+          "actual": "needs_review",
+          "correct": false
+        }
+      ],
+      "failed_targets": [
+        {
+          "phase": "initial",
+          "component": "deterministic",
+          "target": "decision"
+        },
+        {
+          "phase": "initial",
+          "component": "deterministic",
+          "target": "identity_name_match"
+        },
+        {
+          "phase": "initial",
+          "component": "rules",
+          "target": "decision"
+        },
+        {
+          "phase": "initial",
+          "component": "rules",
+          "target": "identity_name_match"
+        },
+        {
+          "phase": "initial",
+          "component": "exceptions",
+          "target": "expected_exception_checks"
+        }
+      ]
+    },
+    {
+      "id": "TC_013",
+      "group": "identity",
+      "description": "Unrelated legal name on supporting PAN card",
+      "passed": false,
+      "error": null,
+      "decision_sequence": [
+        {
+          "target": "decision",
+          "expected": "rejected",
+          "actual": "rejected",
+          "correct": true
+        }
+      ],
+      "failed_targets": [
+        {
+          "phase": "initial",
+          "component": "exceptions",
+          "target": "requested_slots"
+        }
+      ]
+    },
+    {
+      "id": "TC_014",
+      "group": "signatures",
+      "description": "Agreement has no signature",
+      "passed": true,
+      "error": null,
+      "decision_sequence": [
+        {
+          "target": "decision",
+          "expected": "rejected",
+          "actual": "rejected",
+          "correct": true
+        }
+      ],
+      "failed_targets": []
+    },
+    {
+      "id": "TC_015",
+      "group": "signatures",
+      "description": "Bank letter has no stamp",
+      "passed": true,
+      "error": null,
+      "decision_sequence": [
+        {
+          "target": "decision",
+          "expected": "rejected",
+          "actual": "rejected",
+          "correct": true
+        }
+      ],
+      "failed_targets": []
+    },
+    {
+      "id": "TC_016",
+      "group": "quality",
+      "description": "Readable rotated, low-contrast PAN scan",
+      "passed": true,
+      "error": null,
+      "decision_sequence": [
+        {
+          "target": "decision",
+          "expected": "approved",
+          "actual": "approved",
+          "correct": true
+        }
+      ],
+      "failed_targets": []
+    },
+    {
+      "id": "TC_017",
+      "group": "quality",
+      "description": "Obscured PAN: do not invent the identifier",
+      "passed": true,
+      "error": null,
+      "decision_sequence": [
+        {
+          "target": "decision",
+          "expected": "needs_review",
+          "actual": "needs_review",
+          "correct": true
+        }
+      ],
+      "failed_targets": []
+    },
+    {
+      "id": "TC_018",
+      "group": "classification",
+      "description": "Incorporation certificate placed in the PAN slot",
+      "passed": true,
+      "error": null,
+      "decision_sequence": [
+        {
+          "target": "decision",
+          "expected": "rejected",
+          "actual": "rejected",
+          "correct": true
+        }
+      ],
+      "failed_targets": []
+    },
+    {
+      "id": "TC_019",
+      "group": "revision",
+      "description": "Correct a bank account mismatch within the original case",
+      "passed": true,
+      "error": null,
+      "decision_sequence": [
+        {
+          "target": "decision",
+          "expected": "rejected",
+          "actual": "rejected",
+          "correct": true
+        },
+        {
+          "target": "decision",
+          "expected": "approved",
+          "actual": "approved",
+          "correct": true
+        },
+        {
+          "target": "decision",
+          "expected": "approved",
+          "actual": "approved",
+          "correct": true
+        }
+      ],
+      "failed_targets": []
+    },
+    {
+      "id": "TC_020",
+      "group": "revision",
+      "description": "Correct an unsigned agreement and prevent repeat vendor registration",
+      "passed": true,
+      "error": null,
+      "decision_sequence": [
+        {
+          "target": "decision",
+          "expected": "rejected",
+          "actual": "rejected",
+          "correct": true
+        },
+        {
+          "target": "decision",
+          "expected": "approved",
+          "actual": "approved",
+          "correct": true
+        }
+      ],
+      "failed_targets": []
+    }
+  ]
+}

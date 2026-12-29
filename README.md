@@ -149,3 +149,19 @@ Use a new suffix for another independent test. Remove these overrides to return 
 ### PDF upload safety
 
 A PDF containing the recognized catalog-level C2PA Content Credentials manifest (as used by the synthetic test documents) can be accepted without rewriting its original bytes. The validator checks the narrow attachment structure and uncompressed JUMBF container shape; it does not authenticate the credential, verify a signature, or trust claims inside it. Other embedded files, executable actions, JavaScript, encrypted and malformed PDFs remain rejected. Upload errors identify the filename and document slot when available, and a failed draft upload does not remove the saved documents.
+
+## Automated quality benchmark
+
+The separate [evaluation framework](evaluation/README.md) generates 20 reusable
+synthetic vendor cases, evaluates the existing authenticated workflow in isolated
+databases, and reports decision/check accuracy, exceptions, revisions and (with
+explicit live opt-in) Gemini extraction quality and provider usage. Run from the
+repository root:
+
+```powershell
+python evaluation/run_evaluation.py
+```
+
+For the real extraction path start with `python evaluation/run_evaluation.py --mode live --case TC_001`.
+It uses your existing Gemini configuration. The offline run never calls Gemini,
+modifies your vendor database, or sends email.

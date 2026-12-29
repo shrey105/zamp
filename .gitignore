@@ -8,3 +8,7 @@ backend/uploads/
 frontend/node_modules/
 frontend/dist/
 *.tsbuildinfo
+
+# Generated synthetic benchmark documents and local evaluation results
+evaluation/datasets/
+evaluation/reports/
