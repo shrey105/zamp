@@ -198,6 +198,11 @@ async def notify_decision(config, submission_id, *, report=None):
     name = str(metadata.get("legal_name") or "vendor").replace("\r", " ").replace("\n", " ")[:200]
     decision = row["status"]
     report = report or await build_exception_report(config, submission_id)
+    # An infrastructure outage is not a request for the vendor to replace evidence.
+    if any(issue.get("cause") == "provider_failure" for issue in report["issues"]):
+        with transaction(config.database_path) as conn:
+            conn.execute("UPDATE resubmit_tokens SET status='REVOKED' WHERE submission_id=? AND status='ACTIVE'", (submission_id,))
+        return
     link = None
     if _can_auto_correct(decision, report):
         try:

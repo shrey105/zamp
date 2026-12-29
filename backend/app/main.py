@@ -59,11 +59,13 @@ from .pipeline import _demo_pdf
 from .run_events import RunEvents, now as event_now
 from .security import safe_original_filename
 
+from .lifecycle import processing_details
+
 logger = logging.getLogger(__name__)
 
 
 class RevisionRequest(BaseModel):
-    mode: Literal["replace","rerun"] = "replace"
+    mode: Literal["replace","rerun","recover"] = "replace"
     reason: str = Field(min_length=1, max_length=2000)
 
 
@@ -449,6 +451,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {
             "id": submission["id"],
             **case,
+            **processing_details(submission["status"], documents),
             "children": [dict(row) for row in children],
             "duplicate_candidates": json.loads(submission["stage2_summary_json"]).get("duplicate_candidates", []),
             "parent_submission_id": submission["parent_submission_id"],

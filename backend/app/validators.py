@@ -260,13 +260,15 @@ def evaluate_rule_matrix(
             }
         )
 
-    if unavailable_docs:
+    processing_failures = [d for d in documents if d in unavailable_docs or
+                           (d.get("stage2") or {}).get("reprocessing_required") is True]
+    if processing_failures:
         add("extraction_unavailable", "review", "warning",
-            "Some documents could not be read by AI; dependent validations are not conclusive.",
+            "Technical extraction failure: dependent validations are not conclusive. Recover processing before requesting a document correction.",
             documents=[{"slot": d["slot"], "document_id": d.get("id"),
-                        **{k: (d.get("stage2") or {}).get(k) for k in ("error_code", "http_status", "message")
-                           if (d.get("stage2") or {}).get(k) is not None}}
-                       for d in unavailable_docs])
+                        **{k: v for k, v in ((d.get("stage2") or {}).get("technical_failure") or d.get("stage2") or {}).items()
+                           if k in ("error_code", "http_status", "message")}}
+                       for d in processing_failures])
     if strict_form and effective_metadata["declaration_provenance"]["status"] == "unavailable" and not any(d["slot"] == "cbre_vendor_form" for d in unavailable_docs):
         add("form_declarations_unavailable", "review", "warning",
             "Vendor-form declarations could not be verified.", slot="cbre_vendor_form")

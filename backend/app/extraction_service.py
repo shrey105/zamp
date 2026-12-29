@@ -84,7 +84,12 @@ async def extract_with_retries(extractor, item, *, gst_budget, events=None, **kw
             if candidate.get("source") == "unavailable":
                 event["status"] = "failed"
                 event["message"] = f"{slot}: {candidate.get('error_code', 'unavailable')} — {candidate.get('message', 'Extraction unavailable')}"
-                attempts[-1].update({k: candidate[k] for k in ("error_code", "http_status", "message") if k in candidate})
+                failure = {k: candidate[k] for k in ("error_code", "http_status", "message", "transport_attempts") if k in candidate}
+                attempts[-1].update(failure)
+                # Initial usable evidence is retained, but the failed targeted read
+                # must be recoverable and must not trigger a vendor correction.
+                result["reprocessing_required"] = True
+                result["technical_failure"] = failure
                 break
         missing = invalid_fields(slot, result)
     result.update(retry_count=retries, retry_attempts=attempts, unresolved_fields=list(missing))

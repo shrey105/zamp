@@ -62,8 +62,7 @@ python evaluation/run_evaluation.py --mode live --all
 A full run normally needs **roughly 150 fresh document extraction requests**, plus
 the existing bounded targeted field rereads and exception-advisory calls; bulk
 classification adds about 143 more. Actual calls and tokens reported by the provider
-are counted, including failed HTTP calls. No model fallback, transport retry,
-token-budget change, or external email delivery has been introduced. There is no
+are counted, including failed HTTP calls. Transient transport failures may add up to two retry requests per extraction call. No model fallback, token-budget change, or external email delivery has been introduced. There is no
 automated cost estimate because model pricing and returned usage fields can vary.
 A 503, quota error, unavailable extraction or malformed result is not scored as a success.
 

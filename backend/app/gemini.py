@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncio
+import random
+from email.utils import parsedate_to_datetime
 import base64
 import hashlib
 import json
@@ -165,6 +168,39 @@ def _diagnostic(exc: Exception) -> dict[str, Any]:
     return {"error_code": "invalid_response", "message": "Gemini returned invalid JSON or an unexpected response structure."}
 
 
+# Transport retries are independent of targeted field re-reading. Never retry
+# malformed responses, document uncertainty, or permanent API/config errors.
+TRANSPORT_RETRIES = 2
+MAX_RETRY_DELAY = 30
+RETRYABLE_HTTP = {429, 500, 502, 503, 504}
+
+
+def _retry_delay(exc, attempt):
+    if isinstance(exc, httpx.HTTPStatusError):
+        if exc.response.status_code not in RETRYABLE_HTTP:
+            return None
+        header = exc.response.headers.get("Retry-After")
+        if header:
+            try:
+                delay = float(header)
+            except ValueError:
+                try:
+                    delay = (parsedate_to_datetime(header) - datetime.now(timezone.utc)).total_seconds()
+                except (ValueError, TypeError, OverflowError):
+                    delay = 0
+            # Do not retry before the provider's requested cooldown.
+            if delay > MAX_RETRY_DELAY:
+                return None
+            return max(0, delay, 2 ** attempt)
+    elif not isinstance(exc, (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)):
+        return None
+    return 2 ** attempt + random.uniform(0, 0.5)
+
+
+async def _wait_before_retry(delay):
+    await asyncio.sleep(delay)
+
+
 async def check_gemini(content: bytes, *, enabled: bool, api_key: str, model_name: str) -> dict[str, Any]:
     base = {"model": model_name, "ok": False}
     if not enabled:
@@ -318,20 +354,33 @@ async def classify_and_extract(
             result = json.loads(cached["response_json"])
             if isinstance(result, dict) and _cacheable(result, slot):
                 result["cached"] = True
+                result["transport_attempts"] = []
                 return result
         except json.JSONDecodeError:
             pass
 
-    try:
-        parsed = await _generate_once(api_key, model_name, build_generate_payload(content, media_type, slot, focus))
-        result = _normalize_response(parsed, slot)
-        result["cached"] = False
-    except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError, AttributeError) as exc:
-        return {
-            "classification": "unknown", "extracted_fields": {}, "signals": {},
-            "needs_human_review": True, "source": "unavailable", "available": False,
-            **_diagnostic(exc),
-        }
+    attempts = []
+    for attempt in range(1, TRANSPORT_RETRIES + 2):
+        try:
+            parsed = await _generate_once(api_key, model_name, build_generate_payload(content, media_type, slot, focus))
+            result = _normalize_response(parsed, slot)
+            attempts.append({"attempt": attempt, "status": "success"})
+            result.update(cached=False, transport_attempts=attempts)
+            break
+        except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError, AttributeError) as exc:
+            diagnostic = _diagnostic(exc)
+            record = {"attempt": attempt, "status": "failed", **diagnostic}
+            attempts.append(record)
+            delay = _retry_delay(exc, attempt) if attempt <= TRANSPORT_RETRIES else None
+            if delay is not None:
+                record["retry_delay_seconds"] = round(delay, 3)
+                await _wait_before_retry(delay)
+                continue
+            return {
+                "classification": "unknown", "extracted_fields": {}, "signals": {},
+                "needs_human_review": True, "source": "unavailable", "available": False,
+                "transport_attempts": attempts, **diagnostic,
+            }
 
     if not _cacheable(result, slot):
         return result

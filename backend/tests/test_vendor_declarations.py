@@ -101,7 +101,7 @@ def test_internal_resubmission_reextracts_vendor_form(tmp_path, monkeypatch):
     (200, {"candidates": [{"finishReason": "MAX_TOKENS"}]}, "output_truncated"),
     (200, {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "not JSON"}]}}]}, "invalid_response"),
 ])
-def test_provider_failure_no_cache_or_api_retry(tmp_path, monkeypatch, http_status, body, code):
+def test_provider_failure_bounded_retry_and_no_cache(tmp_path, monkeypatch, http_status, body, code):
     db = tmp_path / "db.sqlite"
     initialize_database(db)
     calls = []
@@ -111,10 +111,14 @@ def test_provider_failure_no_cache_or_api_retry(tmp_path, monkeypatch, http_stat
     original = httpx.AsyncClient
     monkeypatch.setattr("backend.app.gemini.httpx.AsyncClient",
                         lambda **kwargs: original(transport=httpx.MockTransport(respond), **kwargs))
+    async def no_wait(delay):
+        pass
+    monkeypatch.setattr("backend.app.gemini._wait_before_retry", no_wait)
     result = asyncio.run(classify_and_extract(b"sample", "application/pdf", "company_pan", mock_mode=False,
                          api_key="fake", model_name="gemini-3.1-flash-lite", database_path=db))
     assert result["source"] == "unavailable" and result["error_code"] == code
-    assert len(calls) == 1
+    assert len(calls) == (3 if http_status in {429,503} else 1)
+    assert len(result["transport_attempts"]) == len(calls)
     assert calls[0].url.path.endswith("/models/gemini-3.1-flash-lite:generateContent")
     with connect(db) as conn:
         assert conn.execute("SELECT COUNT(*) FROM llm_cache").fetchone()[0] == 0
@@ -180,3 +184,31 @@ def test_targeted_reread_does_not_retry_provider_failure(tmp_path):
                 api_key="fake", model_name="test", database_path=tmp_path / "db.sqlite"))
     assert len(calls) == 2
     assert result["retry_count"] == 1 and result["retry_attempts"][0]["error_code"] == "http_503"
+
+
+def test_timeout_then_success_and_retry_after(tmp_path, monkeypatch):
+    db = tmp_path / "retry.sqlite"
+    initialize_database(db)
+    waits, calls = [], []
+    async def record(delay):
+        waits.append(delay)
+    monkeypatch.setattr("backend.app.gemini._wait_before_retry", record)
+    def respond(request):
+        calls.append(request)
+        if len(calls) == 1:
+            raise httpx.ReadTimeout("injected timeout", request=request)
+        if len(calls) == 2:
+            return httpx.Response(429, headers={"Retry-After":"6"}, json={})
+        return httpx.Response(200,json={"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":json.dumps({
+            "classification":"company_pan","extracted_fields":{"legal_name":NAME,"pan":PAN},
+            "signals":{},"needs_human_review":False})}]}}]})
+    original = httpx.AsyncClient
+    monkeypatch.setattr("backend.app.gemini.httpx.AsyncClient",
+                        lambda **kw: original(transport=httpx.MockTransport(respond), **kw))
+    kwargs = dict(mock_mode=False,api_key="fake",model_name="gemini-3.1-flash-lite",database_path=db)
+    result = asyncio.run(classify_and_extract(b"sample","application/pdf","company_pan",**kwargs))
+    assert result["available"] and len(calls) == 3
+    assert 2 <= waits[0] <= 2.5 and waits[1] == 6
+    assert [a.get("error_code") for a in result["transport_attempts"]] == ["timeout","http_429",None]
+    cached = asyncio.run(classify_and_extract(b"sample","application/pdf","company_pan",**kwargs))
+    assert cached["cached"] and cached["transport_attempts"] == [] and len(calls) == 3

@@ -160,10 +160,12 @@ def create_resubmit_link(
     expires_at = (now + timedelta(days=expires_in_days)).isoformat()
     with transaction(database_path) as connection:
         submission = connection.execute(
-            "SELECT status FROM submissions WHERE id = ?", (submission_id,)
+            "SELECT status,rule_matrix_json FROM submissions WHERE id = ?", (submission_id,)
         ).fetchone()
         if not submission:
             raise KeyError(submission_id)
+        if any(check.get("code") == "extraction_unavailable" for check in json.loads(submission["rule_matrix_json"])):
+            raise ValueError("Recover technical extraction failures before requesting vendor document corrections")
         allowed_statuses = {"pending_resubmit", "incomplete", "needs_review"}
         if allow_correctable_rejected:
             allowed_statuses.add("rejected")

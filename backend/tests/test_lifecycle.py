@@ -263,3 +263,65 @@ def test_replacement_content_credentials_upload_and_rerun(tmp_path, monkeypatch)
         assert rerun["status"] == "approved" and rerun["case_id"] == sid
         form = next(d for d in rerun["documents"] if d["slot"] == "cbre_vendor_form")
         assert client.get(form["preview_url"]).content == content
+
+
+def test_selective_recovery_preserves_successes_and_case(tmp_path, monkeypatch):
+    calls = []
+    config = make_settings(tmp_path)
+    fail = True
+    async def extract(content, media_type, slot, **kwargs):
+        calls.append((slot, kwargs.get("force_extract")))
+        return await fake_extract(FORM, unavailable=fail and slot == "bank_certificate")(content, media_type, slot, **kwargs)
+    monkeypatch.setattr("backend.app.lifecycle.classify_and_extract", extract)
+    with ReviewerClient(create_app(config)) as client:
+        sid = saved(client)
+        before = run(client, sid)
+        assert before["status"] == "needs_review"
+        assert before["processing_status"] == "technical_failure"
+        assert before["saved_document_count"] == 6
+        assert [f["slot"] for f in before["technical_failures"]] == ["bank_certificate"]
+        assert not before["vendor_messages"] and not before["active_resubmit_link"]
+        assert len(calls) == 7
+        fail = False
+        rid = reopen(client, sid, "recover")["id"]
+        draft = detail(client, rid)
+        assert sum(d["is_inherited"] for d in draft["documents"]) == 6
+        assert draft["pending_document_count"] == 1
+        recovered = run(client, rid)
+        assert calls[7:] == [("bank_certificate", True)]
+        assert recovered["status"] == "approved"
+        assert recovered["processing_status"] == "complete"
+        assert recovered["saved_document_count"] == 7
+        assert recovered["case_id"] == sid
+        assert detail(client, sid)["documents"] == before["documents"]
+        assert client.post(f"/api/submissions/{rid}/reopen",json={"mode":"recover","reason":"not needed"}).status_code == 409
+
+
+def test_interruption_checkpoints_before_next_read(tmp_path, monkeypatch):
+    config = make_settings(tmp_path)
+    calls = []
+    async def interrupted(content, media_type, slot, **kwargs):
+        calls.append(slot)
+        if len(calls) == 2:
+            with connect(config.database_path) as conn:
+                saved_stage = conn.execute("SELECT stage2_json FROM documents WHERE slot=?",(calls[0],)).fetchone()
+                assert json.loads(saved_stage["stage2_json"])["source"] == "gemini"
+            raise RuntimeError("injected process interruption")
+        return await fake_extract(FORM)(content, media_type, slot, **kwargs)
+    monkeypatch.setattr("backend.app.lifecycle.classify_and_extract", interrupted)
+    with ReviewerClient(create_app(config)) as client:
+        sid = saved(client)
+        first = run(client,sid)
+        assert first["status"] == "processing_failed"
+        assert first["saved_document_count"] == 1
+        assert first["pending_document_count"] == 6
+        completed_slot = calls[0]
+    recovered_calls = []
+    async def recovered(content, media_type, slot, **kwargs):
+        recovered_calls.append(slot)
+        return await fake_extract(FORM)(content,media_type,slot,**kwargs)
+    monkeypatch.setattr("backend.app.lifecycle.classify_and_extract", recovered)
+    with ReviewerClient(create_app(config)) as client:
+        result = run(client,reopen(client,sid,"recover")["id"])
+        assert result["status"] == "approved"
+        assert len(recovered_calls) == 6 and completed_slot not in recovered_calls

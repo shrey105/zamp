@@ -142,7 +142,10 @@ def test_live_path_instruments_provider_and_scores_actual_parsed_response(genera
     assert summary["performance"]["input_token_usage_response_count"] == 14
 
 
-def test_live_provider_outage_is_not_scored_as_success(generated, tmp_path):
+def test_live_provider_outage_is_not_scored_as_success(generated, tmp_path, monkeypatch):
+    async def no_wait(delay):
+        pass
+    monkeypatch.setattr("backend.app.gemini._wait_before_retry", no_wait)
     artifacts, manifest = generated
     env = config(tmp_path)
     selected = [cases()[0]]
@@ -154,7 +157,7 @@ def test_live_provider_outage_is_not_scored_as_success(generated, tmp_path):
         record = run_case(selected[0], artifacts, env, "live")
     assert record["error"] is None and not record["passed"]
     summary = summarize([record], metadata(selected, manifest, "live"))
-    assert summary["performance"]["provider_http_requests"] == 7
-    assert summary["performance"]["provider_http_failures"] == 7
+    assert summary["performance"]["provider_http_requests"] == 21
+    assert summary["performance"]["provider_http_failures"] == 21
     assert summary["metrics"]["live_classification"]["rate"] == 0
     assert summary["metrics"]["live_critical_field_extraction"]["rate"] == 0

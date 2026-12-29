@@ -54,12 +54,42 @@ def _stored_content(config, row):
         raise LifecycleError(409, f"Stored {row['slot']} file is missing or failed integrity checks; replace it before verification.") from exc
 
 
+def needs_reprocessing(stage):
+    return stage.get("source") in {"pending", "unavailable", "mock"} or stage.get("available") is False or stage.get("reprocessing_required") is True
+
+
+def processing_details(status, documents):
+    failures = []
+    pending = 0
+    for doc in documents:
+        stage = json.loads(doc["stage2_json"])
+        if stage.get("source") == "pending":
+            pending += 1
+        elif needs_reprocessing(stage):
+            diagnostic = stage.get("technical_failure") or stage
+            code = diagnostic.get("error_code", "disabled" if stage.get("source") == "mock" else "unavailable")
+            category = "configuration_error" if code in {"disabled", "missing_api_key", "invalid_model", "http_400", "http_401", "http_403", "http_404"} else "technical_failure"
+            failures.append({"document_id": doc["id"], "slot": doc["slot"], "error_code": code,
+                             "category": category, "message": diagnostic.get("message", "Live extraction unavailable."),
+                             "attempt_count": len(diagnostic.get("transport_attempts", []))})
+    if status in {"draft", "processing", "duplicate_candidate"}:
+        state = status
+    elif failures:
+        state = "technical_failure"
+    elif status == "processing_failed" or pending:
+        state = "interrupted"
+    else:
+        state = "complete"
+    return {"processing_status": state, "technical_failures": failures, "pending_document_count": pending,
+            "saved_document_count": len(documents) - len(failures) - pending}
+
+
 def _clone_documents(connection, parent, sid, *, rerun=False):
     for row in connection.execute("SELECT * FROM documents WHERE submission_id=?", (parent,)).fetchall():
         stage = json.loads(row["stage2_json"])
-        reread = rerun or stage.get("source") in {"pending", "unavailable", "mock"} or stage.get("available") is False
+        reread = rerun or needs_reprocessing(stage)
         if reread:
-            stage = {"source": "pending", "force_extract": rerun, "available": False}
+            stage = {"source": "pending", "force_extract": rerun or stage.get("source") == "unavailable" or stage.get("reprocessing_required") is True or bool(stage.get("force_extract")), "available": False}
         connection.execute("""INSERT INTO documents(id,submission_id,slot,original_filename,storage_name,media_type,
             size_bytes,sha256,classification,stage2_json,is_inherited,reused_from_document_id,created_at)
             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
@@ -85,6 +115,10 @@ def open_revision(config, submission_id, mode, reason):
             raise LifecycleError(409, "Approved registrations are locked; use an explicit reviewer re-verification.")
         if not reason.strip():
             raise LifecycleError(422, "A reason for reopening or re-verification is required.")
+        if mode == "recover" and status != "processing_failed" and not any(
+                needs_reprocessing(json.loads(row["stage2_json"]))
+                for row in connection.execute("SELECT stage2_json FROM documents WHERE submission_id=?", (parent["id"],))):
+            raise LifecycleError(409, "No failed or unfinished document extractions to recover.")
         sid = _new_draft(connection, json.loads(parent["metadata_json"]), parent["id"], reason.strip())
         _clone_documents(connection, parent["id"], sid, rerun=mode == "rerun")
         # Prevent vendor links from racing with a reviewer revision.
@@ -268,6 +302,16 @@ async def verify_persisted(config, sid, *, extractor=None):
                 gst_budget=gst_remaining,events=events,mock_mode=config.mock_mode or not config.gemini_review_enabled,
                 api_key=config.gemini_api_key,model_name=config.gemini_model,database_path=config.database_path,
                 force_extract=bool(stage.get("force_extract")))
+            # Commit each completed reading before starting the next provider call.
+            # If the process crashes, this checkpoint survives independently of the final matrix.
+            with transaction(config.database_path) as connection:
+                changed = connection.execute("""UPDATE documents SET classification=?,stage2_json=?
+                    WHERE id=? AND submission_id=? AND sha256=?
+                    AND EXISTS(SELECT 1 FROM submissions WHERE id=? AND status='processing')""",
+                    (stage.get("classification", "unknown"),json.dumps(stage,sort_keys=True),
+                     doc["id"],sid,doc["sha256"],sid))
+                if changed.rowcount != 1:
+                    raise LifecycleError(409, "Saved document changed during extraction")
             if doc["slot"]=="gst_cert":
                 gst_remaining = max(0,gst_remaining-int(stage.get("retry_count",0)))
         files.append({**doc,"content":content,"classification":stage.get("classification","unknown"),"stage2":stage,"persisted":True,"carried_forward":bool(doc["is_inherited"])})

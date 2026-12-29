@@ -119,6 +119,10 @@ export interface Submission {
   latest_status?: string;
   is_latest?: boolean;
   reused?: boolean;
+  processing_status?: string;
+  technical_failures?: {document_id:string; slot:string; error_code:string; category:string; message:string; attempt_count:number}[];
+  pending_document_count?: number;
+  saved_document_count?: number;
   duplicate_candidates?: {case_id: string; submission_id: string; status: string; reasons: string[]}[];
   child_submission_ids?: string[];
   children?: Array<string | { id?: string; submission_id?: string; status?: string }>;
@@ -781,7 +785,7 @@ export const api = {
   async saveDraft(id:string, data:FormData): Promise<Submission> {
     return normalizeSubmission(await request<unknown>(`/submissions/${encodeURIComponent(id)}/draft`,{method:"PUT",body:data}));
   },
-  async reopen(id:string, mode:"replace"|"rerun", reason:string): Promise<Submission> {
+  async reopen(id:string, mode:"replace"|"rerun"|"recover", reason:string): Promise<Submission> {
     return normalizeSubmission(await request<unknown>(`/submissions/${encodeURIComponent(id)}/reopen`,{method:"POST",body:JSON.stringify({mode,reason})}));
   },
   async verifyDraft(id:string): Promise<Submission> {
