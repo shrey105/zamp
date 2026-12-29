@@ -23,7 +23,8 @@ logger = logging.getLogger(__name__)
 SLOT_LABELS = {doc["id"]: doc["name"] for doc in DOC_TYPES}
 HARD_PREFIXES = ("cross_vendor_", "duplicate_document_", "gstin_pan_link", "gstin_declared_state",
                  "document_pan_match", "document_gstin_match", "document_account_match",
-                 "document_ifsc_match", "identity_name_match", "bank_holder_match")
+                 "document_ifsc_match", "identity_name_match", "bank_holder_match",
+                 "bank_holder_is_vendor", "pan_holder_type")
 CAUSES = {"missing_document", "unreadable_evidence", "format_error", "identity_discrepancy",
           "duplicate_detected", "missing_signature_or_stamp", "policy_exception", "unknown", "provider_failure"}
 

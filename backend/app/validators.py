@@ -85,6 +85,74 @@ def normalize_name(value: Any) -> str:
     return " ".join(re.findall(r"[a-z0-9]+", str(value or "").casefold()))
 
 
+_NAME_WORDS = {"pvt": "private", "ltd": "limited", "co": "company", "corp": "corporation"}
+_LEGAL_FORM_WORDS = frozenset({"private", "limited", "llp"})
+# Fourth PAN character: the type of holder. Letters outside this map are not judged here.
+_PAN_HOLDER_TYPES = {
+    "A": "an association of persons", "B": "a body of individuals", "C": "a company",
+    "F": "a firm or LLP", "G": "a government body", "H": "a Hindu undivided family",
+    "J": "an artificial juridical person", "L": "a local authority", "P": "an individual", "T": "a trust",
+}
+
+
+def company_name_words(value: Any) -> list[str]:
+    """Split a business name into words, treating equivalent legal forms as equal."""
+    text = re.sub(r"^\s*m/s\.?\s+", "", str(value or "").casefold())
+    text = re.sub(r"\bl\.\s*l\.\s*p\b", "llp", text).replace("&", " and ")
+    words = [_NAME_WORDS.get(word, word) for word in normalize_name(text).split()]
+    return [
+        "private" if word == "p" and words[index + 1:index + 2] == ["limited"] else word
+        for index, word in enumerate(words)
+    ]
+
+
+def compare_names(expected: Any, candidate: Any, *, auto_pass: float, review_floor: float) -> str:
+    """Return pass, review or fail for two business names.
+
+    Every distinctive word must reach ``auto_pass`` by itself, and the legal form must
+    be the same. Whole-name similarity is not enough to pass: a long shared ending such
+    as "Traders Private Limited" would hide a different company. It only decides
+    whether a mismatch goes to a reviewer or fails.
+    """
+    left, right = company_name_words(expected), company_name_words(candidate)
+    if not left or not right:
+        return "fail"
+    if "".join(left) == "".join(right):
+        return "pass"
+
+    def split(words: list[str]) -> tuple[list[str], list[str]]:
+        end = len(words)
+        while end and words[end - 1] in _LEGAL_FORM_WORDS:
+            end -= 1
+        return words[:end], words[end:]
+
+    (left_core, left_form), (right_core, right_form) = split(left), split(right)
+
+    def same_word(a: str, b: str) -> bool:
+        if a == b:
+            return True
+        if any(char.isdigit() for char in a + b):
+            return False
+        return SequenceMatcher(None, a, b).ratio() >= auto_pass
+
+    if left_core and left_form == right_form and len(left_core) == len(right_core) and all(
+        same_word(a, b) for a, b in zip(left_core, right_core)
+    ):
+        return "pass"
+    return "review" if SequenceMatcher(None, " ".join(left), " ".join(right)).ratio() >= review_floor else "fail"
+
+
+def expected_pan_holder(legal_name: str, cin: str) -> str:
+    """PAN holder letter implied by the vendor's legal form, or "" when it is not certain."""
+    words = company_name_words(legal_name)
+    if words[-1:] == ["llp"]:
+        return "F"
+    # "Limited" alone is not proof: co-operative societies use it too. A CIN is.
+    if words[-2:] == ["private", "limited"] or is_valid_cin(cin):
+        return "C"
+    return ""
+
+
 def is_valid_pan(pan: str) -> bool:
     return bool(_PAN_RE.fullmatch(pan.strip().upper()))
 
@@ -324,6 +392,20 @@ def evaluate_rule_matrix(
         add("legal_name_present", "pass" if legal_name else "fail", "error", "Legal name is required")
     if pan or not suppress_missing:
         add("pan_format", "pass" if is_valid_pan(pan) else "fail", "error", "PAN format is valid" if is_valid_pan(pan) else "PAN format is invalid", pan=pan, **declaration_evidence)
+    expected_holder_type = expected_pan_holder(legal_name, cin)
+    pan_holder_type = pan[3] if is_valid_pan(pan) else ""
+    if expected_holder_type and pan_holder_type in _PAN_HOLDER_TYPES:
+        holder_matches = pan_holder_type == expected_holder_type
+        add(
+            "pan_holder_type",
+            "pass" if holder_matches else "fail",
+            "error",
+            "PAN holder type matches the vendor's legal form"
+            if holder_matches
+            else f"PAN belongs to {_PAN_HOLDER_TYPES[pan_holder_type]}, but the vendor is {_PAN_HOLDER_TYPES[expected_holder_type]}",
+            pan_holder_type=pan_holder_type,
+            expected_holder_type=expected_holder_type,
+        )
     if gstins or not suppress_missing:
         add("gstin_present", "pass" if gstins else "fail", "error", "At least one GSTIN is required")
     for index, gstin in enumerate(gstins):
@@ -450,15 +532,18 @@ def evaluate_rule_matrix(
         duplicate_hashes=sorted(duplicate_files),
     )
 
+    def name_key(value: Any) -> str:
+        return " ".join(company_name_words(value))
+
     legal_aliases = {
-        normalize_name(value)
+        name_key(value)
         for value in (aliases.get("legal_names") or [])
-        if isinstance(value, str) and normalize_name(value)
+        if isinstance(value, str) and name_key(value)
     }
     bank_aliases = {
-        normalize_name(value)
+        name_key(value)
         for value in (aliases.get("bank_holders") or [])
-        if isinstance(value, str) and normalize_name(value)
+        if isinstance(value, str) and name_key(value)
     }
     identity_outcomes: list[str] = []
     bank_identity_outcomes: list[str] = []
@@ -468,24 +553,22 @@ def evaluate_rule_matrix(
         fields = _fields(document)
         candidate_name = _first_value(fields, "legal_name", "company_name", "vendor_name")
         if candidate_name and legal_name:
-            expected, candidate = normalize_name(legal_name), normalize_name(candidate_name)
-            if candidate == expected or candidate in legal_aliases:
-                identity_outcomes.append("pass")
-            else:
-                ratio = SequenceMatcher(None, expected, candidate).ratio()
-                identity_outcomes.append(
-                    "pass"
-                    if ratio >= float(thresholds["legal_name_auto_pass_threshold"])
-                    else "review"
-                    if ratio >= float(thresholds["legal_name_review_floor"])
-                    else "fail"
+            identity_outcomes.append(
+                "pass"
+                if name_key(candidate_name) in legal_aliases
+                else compare_names(
+                    legal_name,
+                    candidate_name,
+                    auto_pass=float(thresholds["legal_name_auto_pass_threshold"]),
+                    review_floor=float(thresholds["legal_name_review_floor"]),
                 )
+            )
         candidate_holder = _first_value(fields, "bank_holder", "bank_account_holder", "account_holder")
         trade_name_matches = (
             document.get("slot") == "bank_certificate"
             and policies["allow_trade_name_on_bank_letter"]
             and bool(candidate_name)
-            and normalize_name(candidate_name) == normalize_name(legal_name)
+            and name_key(candidate_name) == name_key(legal_name)
         )
         if (
             not candidate_holder
@@ -494,26 +577,25 @@ def evaluate_rule_matrix(
         ):
             candidate_holder = candidate_name
         if candidate_holder and bank_holder:
-            expected_holder, candidate_holder_norm = normalize_name(bank_holder), normalize_name(candidate_holder)
+            candidate_holder_key = name_key(candidate_holder)
             if (
-                candidate_holder_norm == expected_holder
-                or candidate_holder_norm in bank_aliases
+                candidate_holder_key in bank_aliases
                 or trade_name_matches
                 or (
                     document.get("slot") == "bank_certificate"
                     and policies["allow_trade_name_on_bank_letter"]
-                    and candidate_holder_norm == normalize_name(legal_name)
+                    and candidate_holder_key == name_key(legal_name)
                 )
             ):
                 bank_identity_outcomes.append("pass")
             else:
-                ratio = SequenceMatcher(None, expected_holder, candidate_holder_norm).ratio()
                 bank_identity_outcomes.append(
-                    "pass"
-                    if ratio >= float(thresholds["bank_name_auto_pass_threshold"])
-                    else "review"
-                    if ratio >= float(thresholds["bank_name_review_floor"])
-                    else "fail"
+                    compare_names(
+                        bank_holder,
+                        candidate_holder,
+                        auto_pass=float(thresholds["bank_name_auto_pass_threshold"]),
+                        review_floor=float(thresholds["bank_name_review_floor"]),
+                    )
                 )
     identity_status = "fail" if "fail" in identity_outcomes else "review" if "review" in identity_outcomes or not identity_outcomes else "pass"
     bank_identity_status = "fail" if "fail" in bank_identity_outcomes else "review" if "review" in bank_identity_outcomes or not bank_identity_outcomes else "pass"
@@ -521,6 +603,25 @@ def evaluate_rule_matrix(
         add("identity_name_match", identity_status, "error" if identity_status == "fail" else "warning", "Document names match the legal name or approved AOP alias" if identity_status == "pass" else "Legal-name identity needs reviewer attention")
     if bank_identity_outcomes or not suppress_missing:
         add("bank_holder_match", bank_identity_status, "error" if bank_identity_status == "fail" else "warning", "Bank holder matches the declared holder or approved AOP alias" if bank_identity_status == "pass" else "Bank-holder identity needs reviewer attention")
+
+    # The documents can agree with each other and still pay someone else, so the declared
+    # holder is also compared with the vendor. Proprietors and trade names can differ
+    # legitimately, so a mismatch goes to a reviewer instead of failing.
+    if legal_name and bank_holder:
+        holder_is_vendor = name_key(bank_holder) in bank_aliases or compare_names(
+            legal_name,
+            bank_holder,
+            auto_pass=float(thresholds["bank_name_auto_pass_threshold"]),
+            review_floor=float(thresholds["bank_name_review_floor"]),
+        ) == "pass"
+        add(
+            "bank_holder_is_vendor",
+            "pass" if holder_is_vendor else "review",
+            "info" if holder_is_vendor else "warning",
+            "Bank account is held in the vendor's name"
+            if holder_is_vendor
+            else "Bank account is not held in the vendor's name; confirm who will be paid",
+        )
 
     normalized_legal = normalize_name(legal_name)
     similar_vendor_names = []
