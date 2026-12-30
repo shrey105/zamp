@@ -53,6 +53,8 @@ From repository root (uses the configured live Gemini API key, real extraction a
 python -m evaluation.run_risk_evaluation --profile low --profile medium --profile high --profile incomplete --output backend/data/risk-live-report.json
 ```
 
+If the API rate-limits consecutive assessments, append `--pause 60` to wait one minute between profiles. The reported processing times exclude these pauses. Risk generation retries a transient timeout or eligible network/server error once. HTTP 429 goes directly to review when a required reading or judgment is unavailable. The incomplete scenario requires successful reads for all five supplied PDFs and scores for the three unaffected categories, so an outage cannot count as a successful missing-credit demonstration.
+
 For offline regressions and build:
 
 ```powershell

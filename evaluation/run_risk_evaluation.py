@@ -13,7 +13,7 @@ import json
 from pathlib import Path
 import secrets
 from tempfile import TemporaryDirectory
-from time import perf_counter
+from time import perf_counter, sleep
 
 from fastapi.testclient import TestClient
 
@@ -52,9 +52,12 @@ def run_profile(config: Settings, profile: str) -> dict:
     expected_band,expected_decision = EXPECTED[profile]
     # Incomplete documents must stay unclassified, complete cases should not need
     # escalation. A deviation from the demo target is visible rather than hidden.
-    passed = (case["status"]=="completed" and report.get("classification")==expected_band
+    passed = (case["status"]=="completed" and all(d["status"] == "read" for d in case["documents"].values())
+              and report.get("classification")==expected_band
               and decision.get("recommendation")==expected_decision
-              and (profile=="incomplete" or decision.get("source")=="gemini"))
+              and (decision.get("source")=="gemini" if profile != "incomplete" else
+                   report.get("overall_score") is None and any("Credit report" in m for m in report.get("missing", []))
+                   and all(c["score"] is not None for c in report["categories"] if c["id"] != "financial")))
     return {"profile":profile, "passed":passed, "seconds":round(perf_counter()-started,2), 
             "expected_classification":expected_band, "expected_recommendation":expected_decision,
             "status":case["status"], "error":case.get("error"), "documents":case["documents"], "report":report}
@@ -64,12 +67,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", action="append", choices=EXPECTED, required=True, help="repeat for multiple profiles")
     parser.add_argument("--output", type=Path, help="optional JSON report of all results")
+    parser.add_argument("--pause", type=int, default=0, help="seconds between profiles for rate-limited API access")
     args=parser.parse_args()
     config=Settings.from_env()
     if not config.gemini_api_key:
         parser.error("GEMINI_API_KEY must be configured in backend/.env or the environment")
     results=[]
     for profile in dict.fromkeys(args.profile):
+        if results and args.pause > 0:
+            sleep(args.pause)
         print(f"Running {profile} with {config.gemini_model}...", flush=True)
         try:
             result=run_profile(config,profile)

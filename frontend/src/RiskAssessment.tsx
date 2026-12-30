@@ -49,7 +49,21 @@ function History() {
   const [cases,setCases]=useState<Assessment[]>([]);
   const [error,setError]=useState("");
   const [loading,setLoading]=useState(true);
-  useEffect(()=>{riskRequest<Assessment[]>().then(setCases).catch(e=>setError(e.message)).finally(()=>setLoading(false))},[]);
+  useEffect(()=>{
+    let active=true;
+    let timer:ReturnType<typeof setTimeout>;
+    async function load() {
+      try {
+        const rows=await riskRequest<Assessment[]>();
+        if (!active) return;
+        setCases(rows);
+        if (rows.some(c=>c.status==="processing")) timer=setTimeout(load,2500);
+      } catch (e) {if (active) setError((e as Error).message);}
+      finally {if (active) setLoading(false);}
+    }
+    void load();
+    return ()=>{active=false;clearTimeout(timer);};
+  },[]);
   return <>
     <header className="page-heading"><div><h1>Vendor risk assessment</h1><p>Evaluate vendor credibility independently from onboarding verification.</p></div><Link to="new" className="button button-primary"><Plus size={15}/> New assessment</Link></header>
     <div className="risk-weight-grid">{Object.entries(categories).map(([key,name],i)=><div className="panel risk-weight" key={key}><span>{name}</span><strong>{[40,25,20,15][i]}%</strong><small>Policy weight</small></div>)}</div>
@@ -92,7 +106,7 @@ function NewAssessment(){
 }
 
 function EvidenceList({assessmentId,evidence}:{assessmentId:string;evidence:Evidence[]}) {
-  return <div className="risk-evidence">{evidence.map((e,i)=><div key={e.chunk_id+":"+i}><a href={"/api/risk-assessments/"+assessmentId+"/documents/"+e.slot} className="quiet-link">{e.filename} · page {e.page}</a>{e.source==="gemini_ocr"&&<span className="risk-muted"> · AI OCR</span>}<blockquote>{e.quote}</blockquote></div>)}</div>;
+  return <div className="risk-evidence">{evidence.map((e,i)=><div key={e.chunk_id+":"+i}><a href={"/api/risk-assessments/"+assessmentId+"/documents/"+e.slot+"#page="+e.page} target="_blank" rel="noopener noreferrer" className="quiet-link">{e.filename} · page {e.page}</a>{e.source==="gemini_ocr"&&<span className="risk-muted"> · AI OCR</span>}<blockquote>{e.quote}</blockquote></div>)}</div>;
 }
 
 function ReviewerForm({item,update}:{item:Assessment;update:(item:Assessment)=>void}){
@@ -143,7 +157,7 @@ function ReportView({item,update}:{item:Assessment;update:(item:Assessment)=>voi
     </Section>)}
     <Section title="Financial metrics · calculated by Python">
       <div className="table-wrap"><table><thead><tr><th>Metric</th>{report.financial_years.map(y=><th key={y}>FY {y}</th>)}</tr></thead><tbody>{metricRows.map(([field,label])=><tr key={field}><td>{label}</td>{report.financial_years.map(y=><td key={y}>{scoreText(metrics.by_financial_year[String(y)]?.[field]??null)}</td>)}</tr>)}</tbody></table></div>
-      <div className="risk-metric-summary"><span>Revenue CAGR: <strong>{scoreText(metrics.revenue_cagr_percent)}{metrics.revenue_cagr_percent!=null?"%":""}</strong></span><span>Non-positive operating cash flow years: <strong>{scoreText(metrics.operating_cash_flow_nonpositive_years)}</strong></span><span>Credit report age: <strong>{scoreText(metrics.credit_report_age_days)} days</strong></span><span>Insurance expiry: <strong>{scoreText(metrics.insurance_days_remaining)} days remaining</strong></span></div>
+      <div className="risk-metric-summary"><span>Revenue CAGR: <strong>{scoreText(metrics.revenue_cagr_percent)}{metrics.revenue_cagr_percent!=null?"%":""}</strong></span><span>Non-positive operating cash flow years: <strong>{scoreText(metrics.operating_cash_flow_nonpositive_years)}</strong></span><span>Credit report age: <strong>{scoreText(metrics.credit_report_age_days)} days</strong></span><span>Insurance expiry: <strong>{metrics.insurance_days_remaining == null ? "Unknown" : metrics.insurance_days_remaining < 0 ? `Expired ${-metrics.insurance_days_remaining} days ago` : `${metrics.insurance_days_remaining} days remaining`}</strong></span></div>
       <p className="risk-muted">A missing or undefined ratio is not zero. Expand reported amounts below to inspect source readings.</p>
       <div className="table-wrap"><table><thead><tr><th>Reported amount (INR)</th>{report.financial_years.map(y=><th key={y}>FY {y}</th>)}</tr></thead><tbody>{financialFields.map(([slot,field,label])=><tr key={field}><td>{label}</td>{report.financial_years.map(year=>{const fact=report.facts[slot]?.[field+":"+year];return <td key={year}>{fact?<details><summary>{Number(fact.value).toLocaleString("en-IN")}</summary><EvidenceList assessmentId={item.id} evidence={[fact.evidence]}/></details>:"—"}</td>})}</tr>)}</tbody></table></div>
     </Section>
@@ -157,6 +171,7 @@ function Detail(){
   const [item,setItem]=useState<Assessment|null>(null);
   const [error,setError]=useState("");
   useEffect(()=>{
+    setItem(null);setError("");
     let cancelled=false;let timer:ReturnType<typeof setTimeout>;
     async function poll(){try{const c=await riskRequest<Assessment>("/"+id);if(cancelled)return;setItem(c);setError("");if(c.status==="processing")timer=setTimeout(poll,1500)}catch(e){if(!cancelled)setError((e as Error).message)}}
     void poll();return()=>{cancelled=true;clearTimeout(timer)}
@@ -168,7 +183,7 @@ function Detail(){
       <header className="page-heading"><div><h1>{item.vendor_name}</h1><p>Risk assessment · {new Date(item.created_at).toLocaleString()}</p></div><RiskBadge kind={item.status==="failed"?"bad":"neutral"}>{fmt(item.status)}</RiskBadge></header>
       {item.status==="processing"&&<div className="notice notice-warn"><LoaderCircle className="spin" size={17}/> {Object.values(item.documents).some(d=>d.status==="processing")?"Reading documents and retrieving evidence.":"Gemini is scoring risk and deciding the recommendation."} You can return to this report from history.</div>}
       {item.error&&<RiskError message={item.error}/>}
-      <Section title="Document evidence"><div className="risk-documents">{slots.map(([slot,title])=>{const doc=item.documents[slot];return <div className="risk-doc" key={slot}><div><strong>{title}</strong>{doc&&<><a className="quiet-link" href={"/api/risk-assessments/"+item.id+"/documents/"+slot}>{doc.filename}</a>{doc.retrieval&&<small>Retrieval: {fmt(doc.retrieval)}{doc.retrieved_chunks!==undefined&&" · "+doc.retrieved_chunks+"/"+doc.chunks+" chunks"}{doc.ocr_pages? " · "+doc.ocr_pages+" OCR pages":""}</small>}{doc.message&&<small>{doc.message}</small>}</>}</div><RiskBadge kind={doc?.status==="read"?"good":doc?.status==="processing"?"neutral":"warn"}>{fmt(doc?.status??"missing")}</RiskBadge></div>})}</div></Section>
+      <Section title="Document evidence"><div className="risk-documents">{slots.map(([slot,title])=>{const doc=item.documents[slot];return <div className="risk-doc" key={slot}><div><strong>{title}</strong>{doc&&<><a className="quiet-link" href={"/api/risk-assessments/"+item.id+"/documents/"+slot} target="_blank" rel="noopener noreferrer">{doc.filename}</a>{doc.retrieval&&<small>Retrieval: {fmt(doc.retrieval)}{doc.retrieved_chunks!==undefined&&" · "+doc.retrieved_chunks+"/"+doc.chunks+" chunks"}{doc.ocr_pages? " · "+doc.ocr_pages+" OCR pages":""}</small>}{doc.message&&<small>{doc.message}</small>}</>}</div><RiskBadge kind={doc?.status==="read"?"good":doc?.status==="processing"?"neutral":"warn"}>{fmt(doc?.status??"missing")}</RiskBadge></div>})}</div></Section>
       {item.report&&<ReportView item={item} update={setItem}/>}
     </>}
   </>;

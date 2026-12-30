@@ -169,7 +169,10 @@ def risk_router(config: Settings):
         case = record(config, assessment_id)
         if slot not in case["documents"] or slot not in DOCUMENTS:
             raise HTTPException(404, "Risk document not found")
-        return FileResponse(path_for(config, assessment_id, slot), media_type="application/pdf",
+        path = path_for(config, assessment_id, slot)
+        if not path.is_file():
+            raise HTTPException(404, "The assessment PDF is unavailable.")
+        return FileResponse(path, media_type="application/pdf", content_disposition_type="inline",
                             filename=case["documents"][slot]["filename"])
 
     @router.post("/{assessment_id}/review")

@@ -106,6 +106,8 @@ def test_model_owns_scores_and_final_decision(tmp_path,monkeypatch,profile,model
     assert result["decision"]["source"]=="gemini" and not result["provisional"]
     assert {c["id"]:c["score"] for c in result["categories"]}==scores
     assert len(calls)==2 and calls[1]["overall_score"]==weighted_score(scores)==result["overall_score"]
+    assert calls[1]["as_of"] == AS_OF.isoformat()
+    assert calls[1]["financial_metrics"] == result["financial_metrics"]
     assert calls[0]["financial_metrics"]["by_financial_year"]["2026"]["current_ratio"] is not None
     assert result["decision"]["evidence"]
 
@@ -278,11 +280,13 @@ def test_review_history_isolation_and_access(tmp_path,monkeypatch):
         assert result["status"]=="completed" and result["report"]["decision"]["recommendation"]=="recommended"
         assert len(client.get("/api/risk-assessments").json())==1
         assert client.get(f"/api/risk-assessments/{aid}/documents/balance_sheet").content==pdfs["balance_sheet"]
+        assert client.get(f"/api/risk-assessments/{aid}/documents/balance_sheet").headers["content-disposition"].startswith("inline")
         review={"reviewer_name":"Reviewer","decision":"request_information","comments":"Need more evidence"}
         assert client.post(f"/api/risk-assessments/{aid}/review",json=review).status_code==409
         incomplete=client.post("/api/risk-assessments",data=data,files=[f for f in files if f[0]!="credit_report"])
         assert incomplete.status_code==202
         incomplete_id=incomplete.json()["id"]
+        assert client.get(f"/api/risk-assessments/{incomplete_id}/documents/credit_report").status_code == 404
         assert client.get(f"/api/risk-assessments/{incomplete_id}").json()["report"]["decision"]["recommendation"]=="human_review_required"
         reviewed=client.post(f"/api/risk-assessments/{incomplete_id}/review",json=review)
         assert reviewed.status_code==200 and reviewed.json()["review"]["decision"]=="request_information"
@@ -319,3 +323,68 @@ def test_page_ocr_is_marked_and_cited(tmp_path,monkeypatch):
     chunks=risk_ai.make_chunks("credit_report","scan.pdf",pages)
     ev=risk_ai.evidence_for({"chunk_id":chunks[0]["id"],"quote":"Long-term rating: AA"},{chunks[0]["id"]:chunks[0]})
     assert ev["source"]=="gemini_ocr" and ev["page"]==1
+
+
+@pytest.mark.parametrize("slot,field,value,year,line,quote", [
+    ("insurance", "insurance_expiry", "2028-01-01", None, "Expiry: 2025-01-01", None),
+    ("credit_report", "credit_date", "2026-11-10", None, "Issued: 2023-11-10", None),
+    ("credit_report", "credit_rating", "AA", None, "Rating: AA-", "Rating: AA"),
+    ("risk_declaration", "experience_years", 9, None, "Experience: 2 years", None),
+    ("profit_loss", "revenue", 10000, 2026, "FY 2024 revenue INR 10000", None),
+    ("profit_loss", "net_profit", 10000, 2026, "FY 2026 profit INR -10000", "10000"),
+    ("profit_loss", "net_profit", 2026, 2026, "FY 2026 profit INR -10000", None),
+    ("profit_loss", "revenue", 10000, 2026, "FY 2026 revenue USD 10000", None),
+])
+def test_real_passage_does_not_validate_an_unsupported_value(slot, field, value, year, line, quote):
+    chunks = risk_ai.make_chunks(slot, "source.pdf", [
+        {"page": 1, "source": "pdf_text", "text": "Legal name: Demo Company\n" + line}])
+    cid = chunks[0]["id"]
+    raw = {"document_type": slot, "entity": {"name": "Demo Company", "chunk_id": cid, "quote": "Demo Company"},
+           "contradiction_detected": False, "facts": [
+               {"field": field, "value": value, "year": year, "quote": quote or line, "chunk_id": cid}]}
+    assert not risk_ai.validate_facts(raw, slot, "Demo Company", chunks, [2026])[0]
+
+
+def test_retrieval_is_local_even_when_chunk_ids_and_filenames_repeat(tmp_path, monkeypatch):
+    async def offline(*args, **kwargs):
+        raise httpx.ConnectError("offline")
+    monkeypatch.setattr(risk_ai, "embed", offline)
+    def retrieve(name, rating):
+        pages = [{"page": i, "source": "pdf_text", "text": text} for i, text in enumerate(
+            [f"Legal name: {name}", "Administrative notes", "Issuer rating: " + rating], 1)]
+        chunks = risk_ai.make_chunks("credit_report", "same.pdf", pages)
+        return asyncio.run(risk_ai.retrieve(make_settings(tmp_path), chunks, ["issuer rating"], top_k=1))[0]
+    first = retrieve("Demo Company", "AA")
+    second = retrieve("Demo Company Two", "B")
+    assert [c["page"] for c in second] == [1, 3]
+    ref = {"chunk_id": first[-1]["id"], "quote": first[-1]["text"]}
+    assert risk_ai.evidence_for(ref, {c["id"]: c for c in second}) is None
+    raw = {"document_type": "credit_report", "entity": {"name": "Demo Company",
+           "chunk_id": second[0]["id"], "quote": "Demo Company"}, "contradiction_detected": False, "facts": []}
+    assert risk_ai.validate_facts(raw, "credit_report", "Demo Company", second, [2026])[1] == "identity_unconfirmed"
+
+
+def test_unconditional_recommendation_with_conditions_escalates(tmp_path, monkeypatch):
+    stub_ai(monkeypatch, dict.fromkeys(CATEGORIES, 15), "recommended",
+            change_decision=lambda raw: raw.update(conditions=["Renew coverage before work starts."]))
+    report = asyncio.run(risk_judgment.assess_risk(make_settings(tmp_path), sample_facts("low", AS_OF), read_docs(), AS_OF))
+    assert report["decision"]["recommendation"] == "human_review_required"
+
+
+@pytest.mark.parametrize("quota, expected_calls", [(True, 1), (False, 2)])
+def test_risk_retry_is_bounded_and_respects_quota(tmp_path, monkeypatch, quota, expected_calls):
+    calls = []
+    async def fail(*args):
+        calls.append(1)
+        if quota:
+            httpx.Response(429, request=httpx.Request("POST", "https://example.test")).raise_for_status()
+        raise httpx.ReadTimeout("network timeout")
+
+    async def skip_delay(delay):
+        assert 2 <= delay <= 2.5
+
+    monkeypatch.setattr(risk_ai, "_generate_once", fail)
+    monkeypatch.setattr(risk_ai, "_wait_before_retry", skip_delay)
+    with pytest.raises(httpx.HTTPError):
+        asyncio.run(risk_ai.generate(make_settings(tmp_path), "prompt", {}))
+    assert len(calls) == expected_calls

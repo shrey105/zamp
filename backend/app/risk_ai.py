@@ -13,7 +13,7 @@ import httpx
 from pypdf import PdfReader, PdfWriter
 
 from .config import Settings
-from .gemini import _generate_once
+from .gemini import _generate_once, _retry_delay, _wait_before_retry
 from .risk_policy import DOCUMENTS, FINANCIAL_FIELDS, QUALITATIVE_FIELDS, ENUMS, number, date_value
 
 MAX_CONTEXT = 90_000
@@ -33,13 +33,24 @@ async def generate(config: Settings, prompt: str, schema: dict, pdf: bytes | Non
     parts = [{"text": prompt}]
     if pdf:
         parts.append({"inlineData": {"mimeType": "application/pdf", "data": base64.b64encode(pdf).decode("ascii")}})
-    return await _generate_once(config.gemini_api_key, config.gemini_model, {
+    payload = {
         "contents": [{"parts": parts}],
         "generationConfig": {
             "responseMimeType": "application/json", "responseJsonSchema": schema,
             "maxOutputTokens": tokens, "temperature": 0,
         },
-    })
+    }
+    try:
+        return await _generate_once(config.gemini_api_key, config.gemini_model, payload)
+    except httpx.HTTPError as exc:
+        # One transport retry only. Quota failures need a cooldown across the batch.
+        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429:
+            raise
+        delay = _retry_delay(exc, 1)
+        if delay is None:
+            raise
+        await _wait_before_retry(delay)
+        return await _generate_once(config.gemini_api_key, config.gemini_model, payload)
 
 
 async def read_pages(config: Settings, pdf: bytes) -> list[dict]:
@@ -158,14 +169,17 @@ def evidence_for(raw: dict, chunks: dict) -> dict | None:
     quote = raw.get("quote")
     if not chunk or not isinstance(quote, str) or len(quote.strip()) < 4 or len(quote) > 1000:
         return None
-    if normalized(quote) not in normalized(chunk["text"]):
+    # Don't allow a partial token (e.g. "AA" cut out of "AAA", or a
+    # positive substring of a negative amount) to stand in for a quote.
+    fragment = re.escape(normalized(quote))
+    if not re.search(r"(?<![\w+−-])" + fragment + r"(?![\w+−-]|[.,]\d)", normalized(chunk["text"])):
         return None
     return {"slot": chunk["slot"], "filename": chunk["filename"], "page": chunk["page"],
             "chunk_id": chunk["id"], "quote": quote.strip(), "source": chunk["source"], "context": chunk["text"]}
 
 
 
-def numeric_quote_matches(value, source):
+def numeric_quote_matches(value, source, year=None):
     """Reject a normalized INR amount absent from its cited reading.
 
     Unit indicators may appear in a table header outside the quoted row. This
@@ -173,7 +187,16 @@ def numeric_quote_matches(value, source):
     """
     quote = source["quote"].replace("−", "-")
     context = source["context"].casefold()
-    units = {1}
+    if year is not None:
+        period = r"(?i)\b(?:FY\s*(?:ending\s*)?(?:\d{1,2}\s+March\s+)?|\d{1,2}\s+March\s+)((?:19|20)\d{2})\b"
+        periods = re.findall(period, quote)
+        if periods and set(periods) != {str(year)}:
+            return False
+        # Date components must not count as amounts.
+        quote = re.sub(period, "", quote)
+        if re.search(r"(?i)\b(?:USD|EUR|GBP)\b|[$€£]", quote):
+            return False
+    units = set()
     for pattern, scale in ((r"\b(?:thousands?|000s)\b", 1_000),
                            (r"\b(?:lakhs?|lacs?)\b", 100_000),
                            (r"\bcrores?\b", 10_000_000),
@@ -188,7 +211,22 @@ def numeric_quote_matches(value, source):
                 raw = -abs(raw)
         except ValueError:
             continue
-        if any(math.isclose(raw * unit, value, rel_tol=1e-9, abs_tol=0.005) for unit in units):
+        if any(math.isclose(raw * unit, value, rel_tol=1e-9, abs_tol=0.005) for unit in units or {1}):
+            return True
+    return False
+
+
+def date_in_quote(value, quote):
+    day = date_value(value)
+    if day is None:
+        return False
+    text = normalized(quote).replace(",", "")
+    formats = ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y",
+               "%d %B %Y", "%d %b %Y", "%d-%b-%Y", "%B %d %Y", "%b %d %Y")
+    for fmt in formats:
+        rendered = day.strftime(fmt).casefold()
+        if any(re.search(r"(?<!\d)" + re.escape(form) + r"(?!\d)", text)
+               for form in (rendered, re.sub(r"\b0(?=\d\b)", "", rendered))):
             return True
     return False
 
@@ -213,7 +251,7 @@ def validate_facts(raw, slot, vendor, chunks, years):
         raise ValueError("Invalid extraction")
     if raw.get("document_type") != slot:
         return {}, "wrong_document", "Content does not match the selected document type."
-    by_id = {c["id"]: c for c in chunks}
+    by_id = {c["id"]: c for c in chunks if c["slot"] == slot}
     entity = raw.get("entity")
     if not isinstance(entity, dict) or not isinstance(entity.get("name"), str):
         return {}, "identity_unconfirmed", "Vendor identity not found."
@@ -221,6 +259,9 @@ def validate_facts(raw, slot, vendor, chunks, years):
     name = entity_key(entity["name"])
     if not source or not name or name != entity_key(vendor) or name not in entity_key(source["quote"]):
         return {}, "identity_unconfirmed", "Document legal name does not match the assessment vendor or cannot be cited."
+    labelled_names = re.findall(r"(?im)^\s*(?:legal|company|vendor) name\s*:\s*([^\n|]+)", source["context"])
+    if any(entity_key(label) != name for label in labelled_names):
+        return {}, "identity_unconfirmed", "The stated company name differs from the assessment vendor."
     if type(raw.get("contradiction_detected")) is not bool:
         raise ValueError("Missing contradiction indicator")
     if not isinstance(raw.get("facts"), list):
@@ -234,7 +275,7 @@ def validate_facts(raw, slot, vendor, chunks, years):
         if source is None:
             continue
         if slot in FINANCIAL_FIELDS:
-            if field not in FINANCIAL_FIELDS[slot] or type(year) is not int or year not in years or number(value) is None or not numeric_quote_matches(value, source):
+            if field not in FINANCIAL_FIELDS[slot] or type(year) is not int or year not in years or number(value) is None or not numeric_quote_matches(value, source, year):
                 continue
             key = f"{field}:{year}"
         else:
@@ -243,9 +284,10 @@ def validate_facts(raw, slot, vendor, chunks, years):
             key = field
             if field in ENUMS and (not isinstance(value, str) or value not in ENUMS[field]):
                 continue
-            if field == "experience_years" and (number(value) is None or value < 0):
+            if field == "experience_years" and (number(value) is None or value < 0 or not any(
+                    float(n) == value for n in re.findall(r"(?i)\b(\d+(?:\.\d+)?)\s*(?:years?|yrs?)\b", source["quote"]))):
                 continue
-            if field in {"credit_date", "insurance_expiry"} and date_value(value) is None:
+            if field in {"credit_date", "insurance_expiry"} and not date_in_quote(value, source["quote"]):
                 continue
             if field == "credit_rating" and (not isinstance(value, str) or not re.fullmatch(r"(?:AAA|AA|A|BBB|BB|B|CCC|CC|C|D|SD|RD)[+-]?", value.strip().upper())):
                 continue
@@ -278,12 +320,13 @@ async def extract_document(config, slot, vendor, filename, pdf, years):
                         "Extract explicitly stated amounts only. Normalize currency to INR rupees (convert stated INR thousands/lakhs/crore). "
                         "Do not convert non-INR currencies, infer amounts, or calculate ratios. Use the stated period and units. "
                         "For each fact provide the actual ending year, normalized numeric value and a verbatim supporting quote "
-                        "including the row value (and year/unit context where possible). Omit ambiguous period, currency or units.")
+                        "including the row label, value, sign and year/unit context where possible. Omit ambiguous period, currency or units.")
     else:
         fields = QUALITATIVE_FIELDS[slot]
         queries = ["Legal company name and document title", *fields.values()]
         selected, mode = await retrieve(config, chunks, queries)
         instructions = ("Extract the following facts only if clearly explicitly supported by retrieved text. Use year=null. "
+                        "Quote the full relevant clause including field label, dates, negations and numeric years of experience. "
                         "Use exact allowed labels where specified; omit unknown or ambiguous facts. Never infer a clean result from silence. Fields: "
                         + json.dumps(fields))
     # Only retrieved passages (or full financial tables) go to Gemini; no other vendor's data is present.
