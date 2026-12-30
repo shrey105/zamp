@@ -59,6 +59,13 @@ class SubmissionMetadata(BaseModel):
         return value.strip() if value else value
 
 
+class ReviewerFeedback(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    reviewer_name: str = Field(min_length=1, max_length=120)
+    reason: str = Field(min_length=1, max_length=2000)
+    check_code: str = Field(min_length=1, max_length=200)
+
+
 class OverrideRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 

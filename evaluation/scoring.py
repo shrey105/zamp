@@ -85,8 +85,13 @@ def score_extraction(documents, artifacts: list[Artifact], slot_fields):
             signals.append(comparison(f"{spec.key}.{key}", value, actual_value,
                                       correct=available and same_field(key, value, actual_value),
                                       inherited=bool(actual.get("is_inherited"))))
-        if not available or stage.get("retry_attempts"):
+        rereads = stage.get("retry_attempts", [])
+        transports = [read.get("transport_attempts", []) for read in [stage, *rereads]]
+        retries = sum(max(0, len(group) - 1) for group in transports)
+        if not actual.get("is_inherited") and (not available or rereads or retries):
             diagnostics.append({"document": spec.key, "source": stage.get("source"),
+                                "transport_retries": retries,
+                                "transport_errors": [a["error_code"] for group in transports for a in group if a.get("error_code")],
                                 "error_code": stage.get("error_code"), "retry_count": stage.get("retry_count", 0),
                                 "retry_errors": [a.get("error_code") for a in stage.get("retry_attempts", []) if a.get("error_code")]})
     return {"classification": classifications, "fields": fields, "signals": signals, "diagnostics": diagnostics}

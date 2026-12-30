@@ -626,7 +626,6 @@ function RunView() {
   const [linkLoading, setLinkLoading] = useState(false);
   const [linkError, setLinkError] = useState("");
   const [linkCopied, setLinkCopied] = useState(false);
-  const [aopDraftId, setAopDraftId] = useState("");
   const [diff, setDiff] = useState<SubmissionDiff | null>(null);
   const [diffLoading, setDiffLoading] = useState(false);
   const [diffError, setDiffError] = useState("");
@@ -712,7 +711,6 @@ function RunView() {
         <div className="form-submit-row">{canRecover&&<button type="button" className="button button-primary" disabled={revisionBusy} onClick={()=>void openRevision("recover")}><RefreshCw size={15}/>Reprocess failed documents</button>}{canChange&&<button type="button" className="button button-secondary" disabled={revisionBusy} onClick={()=>void openRevision("replace")}><Upload size={15}/>{state==="rejected"?"Reopen rejected case":"Replace documents"}</button>}{canRerun&&<button type="button" className="button button-primary" disabled={revisionBusy} onClick={()=>void openRevision("rerun")}><RefreshCw size={15}/>{revisionBusy?"Opening…":"Rerun verification"}</button>}</div>
         <p className="muted-copy">Recovery retains completed document readings and processes only failed or unfinished documents. Replacement reuses unchanged evidence. Rerun reads all saved files again (bypasses extraction cache).</p>
       </section>}
-      {aopDraftId && <div className="notice notice-success"><CheckCircle2 size={16} />Verified aliases were saved as a DRAFT AOP proposal. The active policy is unchanged until the proposal is merged. <Link to={`/aop#${encodeURIComponent(aopDraftId)}`}>Review proposal <ArrowRight size={13} /></Link></div>}
       {metadata.declaration_source === "vendor_form" && <section className="panel form-panel"><div className="panel-heading"><div><h2>Vendor form declarations</h2><p>Read from the completed form, not copied from supporting evidence.</p></div></div><details className="extraction-detail"><summary>View extracted declarations and provenance</summary><pre>{JSON.stringify(Object.fromEntries(Object.entries(metadata).filter(([key]) => ["legal_name", "pan", "gstins", "cin", "ifsc", "account_number", "bank_holder", "state_declared", "is_msme", "udyam_number", "entity_type", "declaration_provenance"].includes(key))), null, 2)}</pre></details></section>}
       <section className="panel live-stages">
         <div className="panel-heading"><div><h2>Execution timeline</h2><p>Committed backend events · refreshed every second</p></div><Badge value={submission.status} /></div>
@@ -723,6 +721,8 @@ function RunView() {
         <div className="panel-heading"><div><h2>Exception resolution</h2><p>Advisory suggestions · deterministic checks remain authoritative</p></div><Badge value={submission.exception_report.source} /></div>
         <div className="stage-list">{submission.exception_report.issues.map(issue => <div className="stage-row" key={issue.check_code}><Badge value={issue.status} /><div><b>{issue.message}</b><small>{humanize(issue.cause)}{issue.human_review ? " · Reviewer attention required" : ""}</small>{issue.ai_suggestion && <><p><strong>AI hypothesis:</strong> {issue.ai_suggestion.explanation}</p><p><strong>Suggested action:</strong> {issue.ai_suggestion.recommended_action}</p></>}</div></div>)}</div>
       </section>}
+      <FeedbackPanel key={id} submission={submission} onUpdated={setSubmission}
+        findings={canRerun && state !== "processing_failed" ? checks.filter(c => ["fail","review"].includes(c.status)) : []} />
       <section className="panel communication-panel"><div className="panel-heading"><div><h2>Vendor communication</h2><p>Notifications, corrections, reminders and escalation history</p></div></div>
         {(submission.vendor_messages ?? []).length ? <div className="stage-list">{submission.vendor_messages!.map(message => <details className="message-row" key={message.id}><summary><span><b>{message.subject}</b><small>{message.recipient || "No contact email"} · {dateLabel(message.created_at)}</small></span><Badge value={message.status} /></summary><pre>{message.body}</pre></details>)}</div> : <p className="muted-copy">No notification recorded yet.</p>}
       </section>
@@ -751,13 +751,13 @@ function RunView() {
       </section>}
       <div className="run-progress"><div className="run-progress-top"><span><Activity size={16} />Verification checks</span><b>{checks.length} <small>of {checks.length} completed</small></b></div><div className="progress-track"><span style={{ width: `${checks.length ? Math.round(checks.length / checks.length * 100) : 0}%` }} /></div></div>
       <div className="run-grid"><section className="panel check-panel"><div className="panel-heading"><div><h2>Verification check matrix</h2><p>Evidence-based checks for this vendor</p></div><span className="count-pill">{checks.length} checks</span></div>
-          {checks.length ? <div className="check-list">{checks.map((check, index) => <div className="check-row" key={check.id ?? `${check.name}-${index}`}><span className={`check-status ${statusTone(check.status)}`}>{/pass|approved|complete|success|verified/i.test(check.status) ? <Check size={15} /> : /fail|reject/i.test(check.status) ? <X size={15} /> : <Clock3 size={15} />}</span><div className="check-main"><b>{check.name ?? humanize(check.id)}</b><span>{check.message ?? check.details ?? "Check result available for review."}</span>{check.severity && <small className="check-severity">Severity: {humanize(check.severity)}</small>}{check.evidence && <details className="check-evidence"><summary>Evidence</summary><pre>{JSON.stringify(check.evidence, null, 2)}</pre></details>}</div>{check.confidence !== undefined && <span className="confidence">{Math.round(Number(check.confidence) <= 1 ? Number(check.confidence) * 100 : Number(check.confidence))}% <small>confidence</small></span>}<Badge value={check.status} /></div>)}</div> : <Empty title="Checks are starting" body="Check results will appear here as the run progresses." />}
+          {checks.length ? <div className="check-list">{checks.map((check, index) => <div className="check-row" key={check.id ?? `${check.name}-${index}`}><span className={`check-status ${statusTone(check.status)}`}>{/pass|approved|complete|success|verified/i.test(check.status) ? <Check size={15} /> : /fail|reject/i.test(check.status) ? <X size={15} /> : <Clock3 size={15} />}</span><div className="check-main"><b>{check.name ?? humanize(check.id)}</b><span>{check.message ?? check.details ?? "Check result available for review."}</span>{typeof check.evidence?.learned_from === "string" && <Link className="quiet-link" to={`/submissions/${encodeURIComponent(check.evidence.learned_from)}`}>Passed using approved learning · View source <ArrowRight size={13}/></Link>}{check.severity && <small className="check-severity">Severity: {humanize(check.severity)}</small>}{check.evidence && <details className="check-evidence"><summary>Evidence</summary><pre>{JSON.stringify(check.evidence, null, 2)}</pre></details>}</div>{check.confidence !== undefined && <span className="confidence">{Math.round(Number(check.confidence) <= 1 ? Number(check.confidence) * 100 : Number(check.confidence))}% <small>confidence</small></span>}<Badge value={check.status} /></div>)}</div> : <Empty title="Checks are starting" body="Check results will appear here as the run progresses." />}
         </section>
         <section className="panel documents-panel"><div className="panel-heading"><div><h2>Submitted documents</h2><p>Select a document to preview</p></div><span className="count-pill">{docs.length}</span></div>{docs.length ? <div className="run-doc-list">{docs.map((doc, index) => <button className={`run-doc ${selectedDoc?.id === doc.id ? "run-doc-active" : ""}`} key={doc.id ?? index} onClick={() => setSelectedDoc(doc)}><span className="run-doc-icon"><FileText size={16} /></span><span><b>{doc.filename ?? doc.name}</b><small>{technicalFailures.some(f=>f.document_id===doc.id)?"Technical extraction failure":doc.is_inherited?"Reused saved reading":(doc.stage2 as {source?:string}|undefined)?.source==="pending"?"Awaiting extraction":doc.content_type ?? "Submitted document"}</small></span><ArrowRight size={14} /></button>)}</div> : <p className="muted-copy">No document metadata returned for this run.</p>}</section>
       </div>
       <div className="run-lower"><section className="panel preview-panel"><div className="panel-heading"><div><h2>Document preview</h2><p>{selectedDoc ? selectedDoc.filename ?? selectedDoc.name : "Select a document above to inspect its evidence"}</p></div>{selectedDoc && <a className="quiet-link" href={api.documentFileUrl(selectedDoc.id)} target="_blank" rel="noreferrer">Open file <ArrowRight size={14} /></a>}</div><DocumentPreview doc={selectedDoc} />{selectedDoc && selectedDoc.stage2 != null && <details className="extraction-detail"><summary>Extraction output and retry history</summary><pre>{JSON.stringify(selectedDoc.stage2, null, 2)}</pre></details>}</section>
         <section className="panel audit-panel"><div className="panel-heading"><div><h2>Audit trail</h2><p>Activity recorded for this submission</p></div><History size={17} className="heading-muted-icon" /></div>{audit.length ? <div className="audit-list">{audit.map((entry, index) => <div className="audit-entry" key={entry.id ?? index}><span className="audit-dot" /><div><b>{entry.action ?? "Submission event"}</b><p>{entry.details ?? entry.actor ?? "Verification pipeline activity"}</p><small>{entry.actor ? `${entry.actor} · ` : ""}{dateLabel(String(entry.timestamp ?? entry.created_at ?? ""))}</small></div></div>)}</div> : <p className="muted-copy">Audit events will appear as the submission progresses.</p>}</section></div>
-      {overrideOpen && <OverrideDialog submissionId={id} onClose={() => setOverrideOpen(false)} onUpdated={(next) => { setSubmission(next); setOverrideOpen(false); if (typeof next.aop_proposal_id === "string") setAopDraftId(next.aop_proposal_id); }} />}
+      {overrideOpen && <OverrideDialog submissionId={id} onClose={() => setOverrideOpen(false)} onUpdated={(next) => { setSubmission(next); setOverrideOpen(false); }} />}
     </>}
   </>;
 }
@@ -814,6 +814,58 @@ function DryRunSummary({ report }: { report: unknown }) {
   </div>;
 }
 
+function FeedbackPanel({submission, findings, onUpdated}: {
+  submission: Submission; findings: CheckResult[]; onUpdated: (next: Submission) => void;
+}) {
+  const [busy,setBusy] = useState(false);
+  const [error,setError] = useState("");
+  const history = submission.feedback ?? [];
+  if (!findings.length && !history.length) return null;
+  async function send(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const data = new FormData(form);
+    setBusy(true);
+    setError("");
+    try {
+      onUpdated(await api.feedback(submission.id, {
+        check_code: String(data.get("finding")), reviewer_name: String(data.get("reviewer")),
+        reason: String(data.get("reason")),
+      }));
+      form.reset();
+    } catch (err) { setError((err as Error).message); }
+    finally { setBusy(false); }
+  }
+  return <section className="panel form-panel">
+    <div className="panel-heading"><div><h2>Reviewer feedback</h2>
+      <p>Feedback leaves the decision unchanged. Proposed changes require AOP approval.</p></div></div>
+    {findings.length > 0 && <form onSubmit={send}>
+      <div className="input-grid">
+        <label className="field"><span>Exception</span><select name="finding" required>
+          {findings.map(c => <option key={c.id} value={c.name}>{humanize(c.name)} · {c.message}</option>)}
+        </select></label>
+        <label className="field"><span>Reviewer name</span><input name="reviewer" required maxLength={120} defaultValue="Zamp Operations"/></label>
+      </div>
+      <label className="field"><span>What did you verify?</span>
+        <textarea name="reason" required maxLength={2000} rows={2} placeholder="For example, I verified the flagged name as this vendor’s trading alias."/>
+        <small>Gemini receives your note and finding. Omit sensitive identifiers.</small>
+      </label>
+      {error && <ErrorNotice message={error}/>}
+      <button className="button button-secondary" disabled={busy}>{busy ? "Analyzing…" : "Save and analyze feedback"}</button>
+    </form>}
+    <div aria-live="polite">{history.map(item => <div className="stage-row" key={item.created_at}>
+      <div><b>{item.analysis.root_cause ? humanize(item.analysis.root_cause) : "Analysis unavailable"}</b>
+        <small>{humanize(item.analysis.source)} · {item.reviewer_name} · {dateLabel(item.created_at)} · {humanize(item.check_code ?? item.decision ?? "")}</small>
+        <p>{item.reason}</p><p>{item.analysis.explanation}</p>
+        <p><strong>Recommendation</strong> · {item.analysis.recommended_improvement}</p>
+        {item.proposal_status === "DRAFT" && item.proposal_id
+          ? <Link className="quiet-link" to={`/aop#${encodeURIComponent(item.proposal_id)}`}>Review proposed learning <ArrowRight size={13}/></Link>
+          : <small>{item.proposal_status === "MERGED" ? "Approved in AOP" : item.proposal_status === "DISCARDED" ? "Rejected in AOP" : "No policy change proposed"}</small>}
+      </div>
+    </div>)}</div>
+  </section>;
+}
+
 function OverrideDialog({ submissionId, onClose, onUpdated }: { submissionId: string; onClose: () => void; onUpdated: (submission: Submission) => void }) {
   const [decision, setDecision] = useState<"APPROVED" | "REJECTED" | "PENDING_RESUBMIT">("APPROVED");
   const [reviewerName, setReviewerName] = useState("Zamp Operations");
@@ -823,23 +875,6 @@ function OverrideDialog({ submissionId, onClose, onUpdated }: { submissionId: st
   const [aliasBankHolder, setAliasBankHolder] = useState("");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
-  const [proposalBusy, setProposalBusy] = useState(false);
-  const [proposal, setProposal] = useState<AopProposal | null>(null);
-  const createAopProposal = async () => {
-    if (!reviewerName.trim() || !reason.trim()) {
-      setError("Enter the reviewer name and override reason before drafting an AOP rule.");
-      return;
-    }
-    setProposalBusy(true); setError("");
-    try {
-      setProposal(await api.proposeAop({
-        reviewer_name: reviewerName.trim(),
-        override_note: reason.trim(),
-        source_submission_id: submissionId,
-      }));
-    } catch (err) { setError((err as Error).message); }
-    finally { setProposalBusy(false); }
-  };
   const save = async (e: FormEvent) => {
     e.preventDefault();
     if (!reviewerName.trim()) { setError("Enter the reviewer name."); return; }
@@ -862,7 +897,7 @@ function OverrideDialog({ submissionId, onClose, onUpdated }: { submissionId: st
     catch (err) { setError((err as Error).message); }
     finally { setSaving(false); }
   };
-  return   <div className="modal-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}><form className="modal" onSubmit={(e) => void save(e)}><div className="modal-title"><span className="section-icon"><ArrowDownUp size={17} /></span><div><h2>Record reviewer decision</h2><p>Submission #{submissionId}</p></div><button type="button" className="icon-button" aria-label="Close" onClick={onClose}><X size={17} /></button></div><div className="notice notice-warn"><ShieldAlert size={17} />This decision applies to the submission and will be recorded in its audit trail.</div><label className="field"><span>Decision</span><select value={decision} onChange={(e) => setDecision(e.target.value as typeof decision)}><option value="APPROVED">Approved</option><option value="REJECTED">Rejected</option><option value="PENDING_RESUBMIT">Pending resubmission</option></select></label><label className="field"><span>Reviewer name <i>*</i></span><input required value={reviewerName} onChange={(e) => setReviewerName(e.target.value)} /></label><label className="field"><span>Reason <i>*</i></span><textarea rows={3} required value={reason} onChange={(e) => setReason(e.target.value)} placeholder="Explain why this reviewer decision is needed…" /></label><section className="override-ai-draft"><div><b>Draft AOP Rule with AI</b><p>Turn this verified override into a proposal tied to this submission.</p></div><button type="button" className="button button-secondary" onClick={() => void createAopProposal()} disabled={proposalBusy || !reason.trim()}>{proposalBusy ? <LoaderCircle className="spin" size={15} /> : <Plus size={15} />}{proposalBusy ? "Drafting…" : "Draft AOP Rule with AI"}</button>{proposal && <div className="override-proposal-preview"><b>Proposal #{proposal.id}</b><p>{String(proposal.diff_summary ?? "No rule changes were produced.")}</p>{proposal.dry_run_report != null && <DryRunSummary report={proposal.dry_run_report} />}<Link to={`/aop#${encodeURIComponent(proposal.id)}`} className="quiet-link">Review proposal in AOP <ArrowRight size={13} /></Link></div>}</section><label className="field field-check"><input type="checkbox" checked={saveAlias} onChange={(e) => setSaveAlias(e.target.checked)} /><span>Create a DRAFT AOP proposal for verified aliases</span></label>{saveAlias && <><p className="muted-copy">The active AOP remains unchanged until an authorized reviewer merges the proposal.</p><label className="field"><span>Alias legal name</span><input value={aliasLegalName} onChange={(e) => setAliasLegalName(e.target.value)} /></label><label className="field"><span>Alias bank holder</span><input value={aliasBankHolder} onChange={(e) => setAliasBankHolder(e.target.value)} /></label></>}{error && <ErrorNotice message={error} />}<div className="modal-actions"><button type="button" className="button button-secondary" onClick={onClose}>Cancel</button><button className="button button-primary" disabled={saving}>{saving ? <LoaderCircle className="spin" size={15} /> : <Check size={15} />}{saving ? "Saving…" : "Record decision"}</button></div></form></div>;
+  return   <div className="modal-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}><form className="modal" onSubmit={(e) => void save(e)}><div className="modal-title"><span className="section-icon"><ArrowDownUp size={17} /></span><div><h2>Record reviewer decision</h2><p>Submission #{submissionId}</p></div><button type="button" className="icon-button" aria-label="Close" onClick={onClose}><X size={17} /></button></div><div className="notice notice-warn"><ShieldAlert size={17} />This decision applies to the submission and will be recorded in its audit trail.</div><label className="field"><span>Decision</span><select value={decision} onChange={(e) => setDecision(e.target.value as typeof decision)}><option value="APPROVED">Approved</option><option value="REJECTED">Rejected</option><option value="PENDING_RESUBMIT">Pending resubmission</option></select></label><label className="field"><span>Reviewer name <i>*</i></span><input required value={reviewerName} onChange={(e) => setReviewerName(e.target.value)} /></label><label className="field"><span>Reason <i>*</i></span><textarea rows={3} required value={reason} onChange={(e) => setReason(e.target.value)} placeholder="Explain why this reviewer decision is needed…" /></label><p className="muted-copy">Gemini analyzes your reason after you save. Omit sensitive identifiers. Review suggested changes in AOP.</p><label className="field field-check"><input type="checkbox" checked={saveAlias} onChange={(e) => setSaveAlias(e.target.checked)} /><span>Suggest verified aliases for this vendor only</span></label>{saveAlias && <><p className="muted-copy">The active AOP remains unchanged until an authorized reviewer merges the proposal.</p><label className="field"><span>Alias legal name</span><input value={aliasLegalName} onChange={(e) => setAliasLegalName(e.target.value)} /></label><label className="field"><span>Alias bank holder</span><input value={aliasBankHolder} onChange={(e) => setAliasBankHolder(e.target.value)} /></label></>}{error && <ErrorNotice message={error} />}<div className="modal-actions"><button type="button" className="button button-secondary" onClick={onClose}>Cancel</button><button className="button button-primary" disabled={saving}>{saving ? <LoaderCircle className="spin" size={15} /> : <Check size={15} />}{saving ? "Saving…" : "Record decision"}</button></div></form></div>;
 }
 
 function proposalHasRegressions(value: unknown): boolean {
@@ -912,7 +947,7 @@ function AopPage() {
     <PageHeading eyebrow="POLICY · VERIFICATION CONFIGURATION" title="AOP policy" description="Review active rules, propose policy updates, and safely approve versioned changes." action={<button className="button button-secondary" onClick={() => void load()}><RefreshCw size={15} />Refresh policy</button>} />
     {error && <ErrorNotice message={error} retry={() => void load()} />}
     {active && <div className="aop-banner"><span className="aop-banner-icon"><Shield size={20} /></span><div><b>{String(active.name ?? active.title ?? "Active operating policy")}</b><p>Version {String(active.version ?? active.id ?? "current")}{active.effective_at || active.created_at ? ` · Effective ${dateLabel(String(active.effective_at ?? active.created_at))}` : ""}{active.created_by ? ` · Updated by ${String(active.created_by)}` : ""}{active.change_reason ? ` · ${active.change_reason}` : ""}</p></div><span className="policy-readonly"><span />ACTIVE</span></div>}
-    <section className="panel aop-panel"><div className="panel-heading"><div><h2>Active AOP aliases</h2><p>Approved names used during vendor identity matching</p></div><span className="soft-icon"><SlidersHorizontal size={17} /></span></div>
+    <section className="panel aop-panel"><div className="panel-heading"><div><h2>Active AOP aliases</h2><p>New aliases apply only to the source vendor’s PAN</p></div><span className="soft-icon"><SlidersHorizontal size={17} /></span></div>
       {loading ? <Loading label="Loading AOP policy…" /> : error ? null : <div className="aop-alias-grid">{aliasGroups.map((group) => <section className="aop-alias-group" key={group.name}><div className="aop-alias-heading"><b>{group.name}</b><span>{group.values.length}</span></div>{group.values.length ? <ul>{group.values.map((alias) => <li key={alias}>{alias}</li>)}</ul> : <p>No aliases configured.</p>}</section>)}</div>}
     </section>
     <ProposalWorkspace onMerged={() => void load()} />
@@ -1015,7 +1050,7 @@ function ProposalWorkspace({ onMerged }: { onMerged: () => void }) {
     <section className="panel proposal-composer">
       <div className="panel-heading"><div><h2>Propose an AOP update</h2><p>Capture an approved exception as a versioned policy proposal.</p></div><span className="soft-icon"><Plus size={17} /></span></div>
       <form className="proposal-form" onSubmit={(event) => void createProposal(event)}>
-        <div className="input-grid"><label className="field"><span>Reviewer name <i>*</i></span><input required value={reviewerName} onChange={(event) => setReviewerName(event.target.value)} /></label><label className="field"><span>Source submission ID <small>(optional)</small></span><input value={sourceSubmissionId} onChange={(event) => setSourceSubmissionId(event.target.value)} placeholder="e.g. submission ID" /></label></div>
+        <div className="input-grid"><label className="field"><span>Reviewer name <i>*</i></span><input required value={reviewerName} onChange={(event) => setReviewerName(event.target.value)} /></label><label className="field"><span>Source submission ID <small>(required for aliases)</small></span><input value={sourceSubmissionId} onChange={(event) => setSourceSubmissionId(event.target.value)} placeholder="e.g. submission ID" /></label></div>
         <label className="field"><span>Verified override note <i>*</i></span><textarea rows={3} required value={overrideNote} onChange={(event) => setOverrideNote(event.target.value)} placeholder="Explain the approved exception and the policy behavior it should change…" /></label>
         <div className="proposal-submit"><span>Proposals remain drafts until reviewed and merged.</span><button className="button button-primary" disabled={busyId === "new"}>{busyId === "new" ? <LoaderCircle className="spin" size={15} /> : <Plus size={15} />}{busyId === "new" ? "Creating…" : "Create proposal"}</button></div>
       </form>
@@ -1033,13 +1068,13 @@ function ProposalWorkspace({ onMerged }: { onMerged: () => void }) {
           <p className="proposal-note">{proposal.override_note}</p>
           <div className="proposal-meta"><span>Reviewer: <b>{proposal.reviewer_name || "—"}</b></span>{proposal.source_submission_id && <Link className="quiet-link" to={`/submissions/${encodeURIComponent(proposal.source_submission_id)}`}>Source #{proposal.source_submission_id}<ArrowRight size={13} /></Link>}</div>
           {proposal.unsupported_reason && <div className="notice notice-warn"><ShieldAlert size={16} />Unsupported: {proposal.unsupported_reason}</div>}
-          {proposal.ai_rationale && <div className="proposal-rationale"><b>AI rationale</b><p>{proposal.ai_rationale}</p></div>}
+          {proposal.ai_rationale && <div className="proposal-rationale"><b>Proposal rationale</b><p>{proposal.ai_rationale}</p></div>}
           <div className="proposal-review-grid"><details><summary>Proposed patch</summary><pre>{formatProposalValue(proposal.proposed_patch)}</pre></details><details><summary>Proposed configuration</summary><pre>{formatProposalValue(proposal.proposed_config)}</pre></details><details><summary>Diff summary</summary><pre>{formatProposalValue(proposal.diff_summary)}</pre></details></div>
           <div className="dry-run-section"><div className="dry-run-heading"><div><b>Dry-run summary</b><small>{hasDryRun ? "Review the impact before applying this proposal." : "Required before the proposal can be merged."}</small></div><button className="button button-secondary" onClick={() => void runDryRun(proposal)} disabled={busyId === proposal.id}>{busyId === proposal.id ? <LoaderCircle className="spin" size={14} /> : <RefreshCw size={14} />}{busyId === proposal.id ? "Working…" : "Run dry-run"}</button></div>
             {hasDryRun ? <DryRunSummary report={proposal.dry_run_report} /> : <p className="muted-copy">No dry-run report is available yet.</p>}
             {regressions && <label className="field field-check regression-ack"><input type="checkbox" checked={Boolean(acknowledgements[proposal.id])} onChange={(event) => setAcknowledgements((previous) => ({ ...previous, [proposal.id]: event.target.checked }))} /><span>I reviewed and acknowledge the regressions reported by this dry run.</span></label>}
           </div>
-          <div className="proposal-actions"><label className="discard-reason"><span className="sr-only">Optional discard reason</span><input value={discardReasons[proposal.id] ?? ""} onChange={(event) => setDiscardReasons((previous) => ({ ...previous, [proposal.id]: event.target.value }))} placeholder="Optional discard reason" /></label><button className="button button-secondary" onClick={() => void discard(proposal)} disabled={busyId === proposal.id}><X size={14} />Discard</button><button className="button button-primary" onClick={() => void merge(proposal)} disabled={busyId === proposal.id || !canMerge}><Check size={14} />Merge proposal</button></div>
+          <div className="proposal-actions"><label className="discard-reason"><span className="sr-only">Optional discard reason</span><input value={discardReasons[proposal.id] ?? ""} onChange={(event) => setDiscardReasons((previous) => ({ ...previous, [proposal.id]: event.target.value }))} placeholder="Optional discard reason" /></label><button className="button button-secondary" onClick={() => void discard(proposal)} disabled={busyId === proposal.id}><X size={14} />Reject</button><button className="button button-primary" onClick={() => void merge(proposal)} disabled={busyId === proposal.id || !canMerge}><Check size={14} />Approve and merge</button></div>
           {!hasDryRun && <small className="proposal-gate">A dry run is required before merge.</small>}{regressions && !acknowledgements[proposal.id] && <small className="proposal-gate">Regression acknowledgement is required before merge.</small>}
         </article>;
       })}</div> : !error && <Empty title="No draft proposals" body="AOP proposals created from reviewer overrides will appear here for review." />}

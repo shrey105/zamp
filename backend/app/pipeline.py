@@ -18,7 +18,8 @@ from .fixtures import demo_fixtures
 from .gemini import classify_and_extract, utc_now
 from .extraction_service import extract_with_retries
 from .run_events import RunEvents
-from .models import OverrideRequest, SubmissionMetadata
+from .models import OverrideRequest, ReviewerFeedback, SubmissionMetadata
+from .feedback import learning_patch
 from .aop_service import (
     active_aop_config,
     apply_patch,
@@ -261,8 +262,16 @@ def _save_submission(
                 aop_config,
                 other_hashes,
             )
+            missing_reviews = {c["code"]: c for c in checks
+                               if c["status"] == "review" and c["code"].startswith("evidence_fields_missing_")}
             for item in prepared:
                 if item["stage2"].get("needs_human_review") and not extraction_unavailable(item, strict=metadata.get("declaration_source") == "vendor_form"):
+                    # Preserve provider uncertainty on the specific review for this file.
+                    missing = missing_reviews.get(f"evidence_fields_missing_{item['id']}")
+                    if missing:
+                        missing["evidence"]["needs_human_review"] = True
+                        missing["message"] += " The extraction also requires human review."
+                        continue
                     checks.append(
                         {
                             "code": f"stage2_review_{item['id']}",
@@ -545,32 +554,30 @@ def get_aop(database_path: Path) -> dict[str, Any]:
     return {"active": next((version for version in versions if version["active"]), None), "versions": versions}
 
 
-def apply_override(database_path: Path, submission_id: str, payload: OverrideRequest) -> dict[str, Any]:
-    if payload.save_alias_to_aop and not (payload.alias_legal_name or payload.alias_bank_holder):
+def record_review(database_path: Path, submission: dict, payload: OverrideRequest | ReviewerFeedback, analysis: dict):
+    submission_id = submission["id"]
+    override = isinstance(payload, OverrideRequest)
+    if override and payload.save_alias_to_aop and not (payload.alias_legal_name or payload.alias_bank_holder):
         raise ValueError("At least one alias must be provided when save_alias_to_aop is true")
     now = utc_now()
     with transaction(database_path) as connection:
-        submission = connection.execute("SELECT id, status FROM submissions WHERE id = ?", (submission_id,)).fetchone()
-        if not submission:
-            raise KeyError(submission_id)
-        if submission["status"] in {"processing","processing_failed","draft","duplicate_candidate"}:
-            raise ValueError("Only completed verification decisions can be overridden")
-        if not case_details(connection, submission_id)["is_latest"]:
-            raise ValueError("Only the latest revision of a vendor case can be overridden")
-        aop_proposal_id: str | None = None
-        if payload.save_alias_to_aop:
-            base_version, current_config = active_aop_config(connection)
-            patch = [
-                {
-                    "op": "add_verified_alias",
-                    "legal_name": payload.alias_legal_name,
-                    "bank_holder_alias": payload.alias_bank_holder or "",
-                    "scope_note": f"Verified by {payload.reviewer_name}: {payload.reason}"[:500],
-                    "source_submission_id": submission_id,
-                }
-            ]
-            proposed_config, diffs = apply_patch(current_config, patch)
+        latest = connection.execute("SELECT status,updated_at FROM submissions WHERE id=?", (submission_id,)).fetchone()
+        if not latest or latest["updated_at"] != submission["updated_at"] or not case_details(connection, submission_id)["is_latest"]:
+            raise ValueError("The case changed during analysis. Reload its latest revision.")
+        aop_proposal_id = None
+        base_version, current_config = active_aop_config(connection)
+        patch = learning_patch(submission, payload, analysis, current_config)
+        if patch:
+            proposed_config, diffs = apply_patch(current_config, patch, source_metadata=submission["metadata"])
+            if patch[0]["op"] == "update_policy_rule":
+                proposed_config["bank_age_source"] = submission_id
             aop_proposal_id = new_proposal_id()
+            if patch[0]["op"] == "add_verified_alias":
+                names = [f"{field}: {patch[0][key]}" for field, key in
+                         (("legal name", "legal_name"), ("bank holder", "bank_holder_alias")) if patch[0].get(key)]
+                change = "For this vendor only, accept " + ", ".join(names) + "."
+            else:
+                change = f"Require bank letters no older than {patch[0]['value']} days for all vendors."
             dry_run_report = run_regression_dry_run(database_path, proposed_config)
             connection.execute(
                 """
@@ -589,7 +596,8 @@ def apply_override(database_path: Path, submission_id: str, payload: OverrideReq
                     json.dumps(patch, sort_keys=True),
                     json.dumps(proposed_config, sort_keys=True),
                     proposal_diff_summary(diffs),
-                    "Created from a reviewer-confirmed alias override; explicit merge is required before activation.",
+                    f"{change} {analysis['source']} · {analysis['root_cause'].replace('_', ' ')}. "
+                    f"{analysis['explanation']} {analysis['recommended_improvement']}",
                     json.dumps(dry_run_report, sort_keys=True),
                     now,
                 ),
@@ -601,6 +609,13 @@ def apply_override(database_path: Path, submission_id: str, payload: OverrideReq
                 {"proposal_id": aop_proposal_id, "base_version": base_version, "diff_summary": proposal_diff_summary(diffs)},
                 payload.reviewer_name,
             )
+        append_audit_event(connection, submission_id, "reviewer_feedback", {
+            "reason": payload.reason, "check_code": getattr(payload, "check_code", None),
+            "decision": getattr(payload, "decision", None), "analysis": analysis,
+            "proposal_id": aop_proposal_id,
+        }, payload.reviewer_name)
+        if not override:
+            return
         connection.execute(
             """
             UPDATE submissions SET status = ?, decision_source = 'human_override', reviewer_name = ?,
@@ -622,11 +637,3 @@ def apply_override(database_path: Path, submission_id: str, payload: OverrideReq
             },
             payload.reviewer_name,
         )
-    return {
-        "submission_id": submission_id,
-        "decision": payload.decision,
-        "decision_source": "human_override",
-        "aop_version": None,
-        "aop_proposal_id": aop_proposal_id,
-        "updated_at": now,
-    }

@@ -78,18 +78,16 @@ def test_scoring_preserves_critical_values_and_types():
 def test_offline_uses_real_api_revisions_without_touching_configured_workspace(generated, tmp_path):
     artifacts, manifest = generated
     env = config(tmp_path)
-    selected = [c for c in cases() if c.id in {"TC_001", "TC_012", "TC_019", "TC_020"}]
+    selected = [c for c in cases() if c.id in {"TC_001", "TC_012", "TC_013", "TC_019", "TC_020"}]
     records = [run_case(c, artifacts, env, "offline") for c in selected]
     assert all(r["error"] is None and r["provider_requests"] == [] for r in records)
-    assert records[0]["passed"] and records[2]["passed"] and records[3]["passed"]
-    # TC_012 is an intentionally exposed regression: do not encode its current
-    # wrong decision as the desired label. A future fix is free to pass it.
+    assert all(r["passed"] for r in records)
     assert records[1]["steps"][0]["rules"]["decision"]["expected"] == "approved"
     summary = summarize(records, metadata(selected, manifest))
     assert summary["metrics"]["live_classification"] is None
     assert summary["metrics"]["live_critical_field_extraction"] is None
     assert summary["performance"]["provider_http_requests"] == 0
-    assert summary["verification_steps"] == {"completed": 7, "planned": 7}
+    assert summary["verification_steps"] == {"completed": 8, "planned": 8}
     assert env.database_path.read_bytes() == b"sentinel database; must never be opened"
     assert (env.upload_dir / "marker").read_text() == "keep"
     assert compare(summary, summary)["regressions"] == []
@@ -118,15 +116,18 @@ def test_live_path_instruments_provider_and_scores_actual_parsed_response(genera
             truth[hashlib.sha256(clean_bytes(artifact, env)).hexdigest()] = oracle_stage(artifact)
 
     def transport(request):
-        if str(request.url).endswith(":generateContent"):
-            payload = json.loads(request.content)
+        assert str(request.url).endswith(":generateContent")
+        payload = json.loads(request.content)
+        if len(payload["contents"][0]["parts"]) > 1:
             data = base64.b64decode(payload["contents"][0]["parts"][1]["inlineData"]["data"])
             stage = truth[hashlib.sha256(data).hexdigest()]
             parsed = {k: stage[k] for k in ("classification", "extracted_fields", "signals", "needs_human_review")}
             body = {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": json.dumps(parsed)}]}}],
                     "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5, "totalTokenCount": 15}}
         else:
-            body = {"output_text": json.dumps({"issues": [], "communication_style":"concise"})}
+            assert payload["generationConfig"] == {"maxOutputTokens": 1200, "responseMimeType": "application/json"}
+            text = json.dumps({"issues": [], "communication_style":"concise"})
+            body = {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": text}]}}]}
         return httpx.Response(200, request=request, json=body)
 
     with mock_http(transport):
@@ -137,7 +138,7 @@ def test_live_path_instruments_provider_and_scores_actual_parsed_response(genera
     assert summary["metrics"]["live_classification"]["rate"] == 1
     assert summary["metrics"]["live_signature_stamp_cheque_signals"]["rate"] == 1
     assert summary["metrics"]["live_bulk_classification"]["total"] == 7
-    assert summary["performance"]["provider_requests_by_endpoint"] == {"generateContent": 14, "interactions": 1}
+    assert summary["performance"]["provider_requests_by_endpoint"] == {"generateContent": 15}
     assert summary["performance"]["observed_input_tokens"] == 140
     assert summary["performance"]["input_token_usage_response_count"] == 14
 
@@ -159,5 +160,8 @@ def test_live_provider_outage_is_not_scored_as_success(generated, tmp_path, monk
     summary = summarize([record], metadata(selected, manifest, "live"))
     assert summary["performance"]["provider_http_requests"] == 21
     assert summary["performance"]["provider_http_failures"] == 21
+    assert summary["performance"]["extraction_transport_retries"] == 14
+    assert summary["performance"]["targeted_rereads"] == 0
+    assert summary["performance"]["extraction_diagnostics"] == {"http_503": 7}
     assert summary["metrics"]["live_classification"]["rate"] == 0
     assert summary["metrics"]["live_critical_field_extraction"]["rate"] == 0

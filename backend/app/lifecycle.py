@@ -128,6 +128,57 @@ def open_revision(config, submission_id, mode, reason):
     return {"id": sid, "status": "draft", "reused": False}
 
 
+def _store_pending(connection, config, sid, file, paths):
+    name = str(uuid.uuid4())
+    path = config.upload_dir / name
+    with path.open("xb") as output:
+        paths.append(path)
+        output.write(file["content"])
+    connection.execute("""INSERT INTO documents(id,submission_id,slot,original_filename,storage_name,media_type,
+       size_bytes,sha256,classification,stage2_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+        (str(uuid.uuid4()),sid,file["slot"],safe_original_filename(file["original_filename"]),name,file["media_type"],
+         len(file["content"]),hashlib.sha256(file["content"]).hexdigest(),"unknown",
+         json.dumps({"source":"pending","available":False}),utc_now()))
+
+
+def reserve_live_submission(config, metadata, files):
+    """Store validated direct uploads before acknowledging a background job."""
+    parent = metadata.get("parent_submission_id")
+    sid, started = str(uuid.uuid4()), utc_now()
+    paths = []
+    try:
+        with transaction(config.database_path) as connection:
+            if parent:
+                current = connection.execute("SELECT status,metadata_json FROM submissions WHERE id=?", (parent,)).fetchone()
+                if not current:
+                    raise LifecycleError(404, "Parent submission not found")
+                if current["status"] in {"draft", "processing", "duplicate_candidate", "approved"} or not case_details(connection, parent)["is_latest"]:
+                    raise LifecycleError(409, "Open the current vendor case and choose an authorized revision")
+                for key, value in json.loads(current["metadata_json"]).items():
+                    if key != "parent_submission_id" and metadata.get(key) in (None, "", []):
+                        metadata[key] = value
+            connection.execute("""INSERT INTO submissions(id,parent_submission_id,status,decision_source,
+                metadata_json,created_at,updated_at) VALUES (?,?,'processing','user',?,?,?)""",
+                (sid, parent, json.dumps(metadata), started, started))
+            if parent:
+                _clone_documents(connection, parent, sid)
+                for slot in {f["slot"] for f in files} - {"gst_cert"}:
+                    connection.execute("DELETE FROM documents WHERE submission_id=? AND slot=?", (sid, slot))
+                retained = connection.execute("SELECT COUNT(*) FROM documents WHERE submission_id=?", (sid,)).fetchone()[0]
+                if retained + len(files) > 32:
+                    raise LifecycleError(422, "A submission can contain at most 32 files")
+                for row in connection.execute("SELECT * FROM documents WHERE submission_id=?", (sid,)):
+                    _stored_content(config, row)
+                connection.execute("UPDATE resubmit_tokens SET status='REVOKED' WHERE submission_id=? AND status='ACTIVE'", (parent,))
+            for file in files:
+                _store_pending(connection, config, sid, file, paths)
+    except BaseException:
+        for path in paths:
+            path.unlink(missing_ok=True)
+        raise
+    return {"id": sid, "status": "processing", "created_at": started}
+
+
 def save_draft(config, sid, raw_metadata, files, remove_slots, remove_ids=(), expected_updated_at=None):
     if not set(remove_slots) <= SUPPORTED_DOCUMENT_TYPES:
         raise LifecycleError(422, "Invalid document slot to remove")
@@ -165,16 +216,7 @@ def save_draft(config, sid, raw_metadata, files, remove_slots, remove_ids=(), ex
                 sha = hashlib.sha256(file["content"]).hexdigest()
                 if connection.execute("SELECT 1 FROM documents WHERE submission_id=? AND slot=? AND sha256=?",(sid,file["slot"],sha)).fetchone():
                     continue
-                name = str(uuid.uuid4())
-                path = config.upload_dir / name
-                with path.open("xb") as output:
-                    output.write(file["content"])
-                paths.append(path)
-                connection.execute("""INSERT INTO documents(id,submission_id,slot,original_filename,storage_name,media_type,
-                   size_bytes,sha256,classification,stage2_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
-                    (str(uuid.uuid4()),sid,file["slot"],safe_original_filename(file["original_filename"]),name,file["media_type"],
-                     len(file["content"]),hashlib.sha256(file["content"]).hexdigest(),"unknown",
-                     json.dumps({"source":"pending","available":False}),utc_now()))
+                _store_pending(connection, config, sid, file, paths)
             if connection.execute("SELECT COUNT(*) FROM documents WHERE submission_id=?",(sid,)).fetchone()[0] > 32:
                 raise LifecycleError(422,"A submission can contain at most 32 files")
             connection.execute("UPDATE submissions SET metadata_json=?,updated_at=? WHERE id=?", (json.dumps(metadata),utc_now(),sid))
@@ -213,16 +255,7 @@ def reserve_scoped_revision(config, token, uploads):
                 _stored_content(config,row)
             for slot, files in uploads.items():
                 for file in files:
-                    name = str(uuid.uuid4())
-                    path = config.upload_dir / name
-                    with path.open("xb") as output:
-                        output.write(file["content"])
-                    paths.append(path)
-                    connection.execute("""INSERT INTO documents(id,submission_id,slot,original_filename,storage_name,
-                        media_type,size_bytes,sha256,classification,stage2_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
-                        (str(uuid.uuid4()),sid,slot,safe_original_filename(file["original_filename"]),name,file["media_type"],
-                         len(file["content"]),hashlib.sha256(file["content"]).hexdigest(),"unknown",
-                         json.dumps({"source":"pending","available":False}),utc_now()))
+                    _store_pending(connection, config, sid, {**file, "slot": slot}, paths)
             connection.execute("UPDATE submissions SET status='processing',decision_source='resubmission',updated_at=? WHERE id=?",(utc_now(),sid))
             connection.execute("UPDATE resubmit_tokens SET status='USED',used_by_submission_id=? WHERE token=?",(sid,token))
             connection.execute("UPDATE resubmit_tokens SET status='REVOKED' WHERE submission_id=? AND status='ACTIVE'",(parent["id"],))

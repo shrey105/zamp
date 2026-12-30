@@ -19,10 +19,11 @@ from .config import Settings
 from .reviewer_auth import install_auth
 from .case_service import case_details, case_index
 from .lifecycle import (LifecycleError, create_draft, save_draft, open_revision, reserve_verification,
-                        verify_persisted, reserve_scoped_revision, scoped_receipt)
-from . import resubmit_service
+                        verify_persisted, reserve_live_submission, reserve_scoped_revision, scoped_receipt)
+from . import pipeline, resubmit_service
 from .db import connect, initialize_database, transaction
-from .models import OverrideRequest
+from .models import OverrideRequest, ReviewerFeedback
+from .feedback import analyse, technical
 from .aop_service import (
     active_aop_config,
     apply_patch,
@@ -36,7 +37,7 @@ from .aop_service import (
 from .pipeline import (
     MissingParentDocument,
     MissingParentSubmission,
-    apply_override,
+    record_review,
     append_audit_event,
     create_submission,
     normalize_metadata,
@@ -174,22 +175,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         finally:
             await form.close()
 
-    async def run_queued(submission_id, metadata, files):
-        try:
-            await create_submission(
-                config.database_path, config.upload_dir, metadata, files,
-                mock_mode=config.mock_mode, gemini_review_enabled=config.gemini_review_enabled,
-                api_key=config.gemini_api_key, model_name=config.gemini_model,
-                max_upload_bytes=config.max_upload_bytes, submission_id=submission_id,
-            )
-        except Exception:
-            logger.exception("Verification failed for %s", submission_id)
-            with transaction(config.database_path) as connection:
-                connection.execute("UPDATE submissions SET status='processing_failed',updated_at=? WHERE id=?", (event_now(), submission_id))
-                append_audit_event(connection, submission_id, "VERIFICATION_FAILED", {"status": "processing_failed"})
-            return
-        await complete_automation(config, submission_id, live=True)
-
     @application.post("/api/submissions/drafts", status_code=201)
     def new_draft():
         return create_draft(config.database_path)
@@ -235,9 +220,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def reopen(submission_id: str, payload: RevisionRequest):
         return open_revision(config,submission_id,payload.mode,payload.reason)
 
-    async def run_saved(submission_id, *, scoped=False):
+    async def run_saved(submission_id, *, extractor=None):
         try:
-            await verify_persisted(config,submission_id,extractor=resubmit_service.classify_and_extract if scoped else None)
+            await verify_persisted(config,submission_id,extractor=extractor)
         except Exception:
             logger.exception("Saved verification failed for %s",submission_id)
             with transaction(config.database_path) as connection:
@@ -308,26 +293,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         await upload.close()
             try:
                 if live:
-                    normalized = normalize_metadata(metadata)
-                    parent_id = normalized.get("parent_submission_id")
-                    submission_id = str(uuid.uuid4())
-                    started = event_now()
-                    with transaction(config.database_path) as connection:
-                        if parent_id:
-                            current = connection.execute("SELECT status FROM submissions WHERE id=?", (parent_id,)).fetchone()
-                            if not current:
-                                raise MissingParentSubmission(parent_id)
-                            if current["status"] in {"draft","processing","duplicate_candidate","approved"} or not case_details(connection,parent_id)["is_latest"]:
-                                raise MissingParentDocument("Open the current vendor case and choose an authorized revision")
-                        connection.execute(
-                            "INSERT INTO submissions(id,parent_submission_id,status,decision_source,metadata_json,created_at,updated_at) VALUES (?,?,'processing','user',?,?,?)",
-                            (submission_id,parent_id,json.dumps(normalized),started,started),
-                        )
-                    with RunEvents(config.database_path, submission_id).stage("accepted", f"Accepted {len(files)} validated uploads"):
+                    result = reserve_live_submission(config, normalize_metadata(metadata), files)
+                    with RunEvents(config.database_path, result["id"]).stage("accepted", f"Accepted {len(files)} validated uploads"):
                         pass
-                    background_tasks.add_task(run_queued, submission_id, metadata, files)
+                    background_tasks.add_task(run_saved, result["id"], extractor=pipeline.classify_and_extract)
                     response.status_code = 202
-                    return {"id": submission_id, "status": "processing", "created_at": started}
+                    return result
                 result = await create_submission(
                     config.database_path,
                     config.upload_dir,
@@ -339,6 +310,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     model_name=config.gemini_model,
                     max_upload_bytes=config.max_upload_bytes,
                 )
+            except LifecycleError:
+                raise
             except MissingParentDocument as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             except MissingParentSubmission as exc:
@@ -433,6 +406,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "SELECT * FROM audit_events WHERE submission_id = ? ORDER BY created_at, id",
                 (submission_id,),
             ).fetchall()
+            proposals = {r["id"]: r["status"] for r in connection.execute(
+                "SELECT id,status FROM aop_proposals WHERE source_submission_id=?", (submission_id,))}
             children = connection.execute(
                 "SELECT id, status, created_at, updated_at FROM submissions WHERE parent_submission_id = ? ORDER BY created_at",
                 (submission_id,),
@@ -510,6 +485,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 }
                 for row in checks
             ],
+            "feedback": [
+                {**data, "reviewer_name": row["actor"], "created_at": row["created_at"],
+                 "proposal_status": proposals.get(data["proposal_id"])}
+                for row in reversed(audit) if row["event_type"] == "reviewer_feedback"
+                for data in [json.loads(row["payload_json"])]
+            ],
             "audit": [
                 {
                     "id": row["id"],
@@ -550,19 +531,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             },
         )
 
-    @application.post("/api/submissions/{submission_id}/override")
-    async def override_submission(submission_id: str, payload: OverrideRequest) -> dict[str, Any]:
+    async def review(submission_id, payload):
+        submission = get_submission(submission_id)
+        if not submission["is_latest"] or submission["status"] in {"processing", "processing_failed", "draft", "duplicate_candidate"}:
+            raise HTTPException(422, "Review the latest completed verification")
         try:
-            override_result = apply_override(config.database_path, submission_id, payload)
-            await complete_automation(config, submission_id)
-            submission = get_submission(submission_id)
-            if override_result["aop_proposal_id"]:
-                submission["aop_proposal_id"] = override_result["aop_proposal_id"]
-            return submission
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail="Submission not found") from exc
+            analysis = await analyse(config, submission, payload)
+            record_review(config.database_path, submission, payload, analysis)
         except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+            raise HTTPException(422, str(exc)) from exc
+        if isinstance(payload, OverrideRequest):
+            await complete_automation(config, submission_id)
+        updated = get_submission(submission_id)
+        updated["aop_proposal_id"] = updated["feedback"][0]["proposal_id"]
+        return updated
+
+    @application.post("/api/submissions/{submission_id}/feedback")
+    async def feedback(submission_id: str, payload: ReviewerFeedback):
+        return await review(submission_id, payload)
+
+    @application.post("/api/submissions/{submission_id}/override")
+    async def override_submission(submission_id: str, payload: OverrideRequest):
+        return await review(submission_id, payload)
 
     @application.get("/api/aop")
     def aop() -> dict[str, Any]:
@@ -575,11 +565,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             source_context = None
             if payload.source_submission_id:
                 source = connection.execute(
-                    "SELECT id, metadata_json, rule_matrix_json FROM submissions WHERE id = ?",
+                    "SELECT id, status, metadata_json, rule_matrix_json FROM submissions WHERE id = ?",
                     (payload.source_submission_id,),
                 ).fetchone()
                 if not source:
                     raise HTTPException(status_code=404, detail="Source submission not found")
+                if source["status"] in {"processing", "processing_failed", "draft", "duplicate_candidate"}:
+                    raise HTTPException(422, "Choose a completed source verification")
                 documents = connection.execute(
                     "SELECT id, slot, classification, stage2_json FROM documents WHERE submission_id = ?",
                     (payload.source_submission_id,),
@@ -602,6 +594,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         for row in documents
                     ],
                 }
+                if technical(source_context["checks"], source_context["documents"]):
+                    raise HTTPException(422, "Recover technical failures before proposing a learning")
         try:
             draft = await propose_patch_from_note(
                 payload.override_note,
@@ -611,7 +605,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 api_key=config.gemini_api_key,
                 model_name=config.gemini_model,
             )
-            proposed_config, diffs = apply_patch(active_config, draft["ops"])
+            for op in draft["ops"]:
+                if op["op"] == "add_verified_alias":
+                    if source_context:
+                        op["source_submission_id"] = payload.source_submission_id
+                    else:
+                        draft["unsupported_reason"] = "Select a verified source submission to scope this alias."
+            proposed_config, diffs = apply_patch(active_config, draft["ops"],
+                                                 source_metadata=source_context["metadata"] if source_context else None)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         diff_summary = proposal_diff_summary(diffs)
@@ -839,7 +840,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     child_id = result["child_submission_id"]
                     with RunEvents(config.database_path, child_id).stage("accepted", "Accepted requested replacement documents"):
                         pass
-                    background_tasks.add_task(run_saved, child_id, scoped=True)
+                    background_tasks.add_task(run_saved, child_id, extractor=resubmit_service.classify_and_extract)
                     response.status_code = 202
                     return result
                 result = reserve_scoped_revision(config,token,uploads)

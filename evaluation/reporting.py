@@ -47,6 +47,7 @@ def summarize(records, metadata):
     elapsed = [s["verification_seconds"] for s in steps]
     provider = [p for c in records for p in c["provider_requests"]]
     fresh = [s["extraction"] for s in steps if s["extraction"] is not None]
+    diagnostics = [d for s in fresh for d in s["diagnostics"]]
     classifications = [r for s in fresh for r in s["classification"] if not r["inherited"]]
     fields = [r for s in fresh for r in s["fields"] if not r["inherited"]]
     signals = [r for s in fresh for r in s["signals"] if not r["inherited"]]
@@ -91,8 +92,12 @@ def summarize(records, metadata):
             "observed_output_tokens": sum(p["output_tokens"] for p in provider if "output_tokens" in p) if any("output_tokens" in p for p in provider) else None,
             "input_token_usage_response_count": sum("input_tokens" in p for p in provider),
             "output_token_usage_response_count": sum("output_tokens" in p for p in provider),
-            "extraction_diagnostics": dict(Counter(d.get("error_code") or "unknown" for s in fresh for d in s["diagnostics"]
-                                                   if d.get("source") == "unavailable")),
+            "extraction_transport_retries": sum(d["transport_retries"] for d in diagnostics),
+            "targeted_rereads": sum(d["retry_count"] for d in diagnostics),
+            "extraction_diagnostics": dict(Counter(
+                code for d in diagnostics for code in
+                ([d.get("error_code") or "unknown"] if d.get("source") == "unavailable" else d["retry_errors"])
+            )),
             "advisory_issues": sum(s["advisory"]["issues"] for s in steps),
             "advisory_issues_with_ai_suggestion": sum(s["advisory"]["with_ai_suggestion"] for s in steps),
         },

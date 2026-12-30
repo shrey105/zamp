@@ -126,6 +126,11 @@ def derive_flagged_slots(database_path: Path, submission_id: str) -> tuple[list[
                  "classification_")) or code.endswith(("_signature_present","_stamp_present")) or code == "cancelled_cheque_mark"):
                 continue
         evidence = check.get("evidence") or {}
+        if code == "identity_name_match" and evidence.get("conflicting_slots"):
+            for slot in evidence["conflicting_slots"]:
+                if slot in existing_slots:
+                    flag(slot, "The legal name on this document conflicts with the declared legal name.")
+            continue
         if code == "required_documents":
             for slot in evidence.get("missing_slots", []):
                 if isinstance(slot, str):
@@ -152,8 +157,6 @@ def create_resubmit_link(
     *, allow_correctable_rejected: bool = False, reuse_active: bool = False,
 ) -> dict[str, Any]:
     required_slots, slot_reasons = derive_flagged_slots(database_path, submission_id)
-    if not required_slots:
-        raise ValueError("No corrective document slots were identified")
     now = datetime.now(timezone.utc)
     token = secrets.token_urlsafe(24)
     created_at = now.isoformat()
@@ -166,6 +169,8 @@ def create_resubmit_link(
             raise KeyError(submission_id)
         if any(check.get("code") == "extraction_unavailable" for check in json.loads(submission["rule_matrix_json"])):
             raise ValueError("Recover technical extraction failures before requesting vendor document corrections")
+        if not required_slots:
+            raise ValueError("No corrective document slots were identified")
         allowed_statuses = {"pending_resubmit", "incomplete", "needs_review"}
         if allow_correctable_rejected:
             allowed_statuses.add("rejected")

@@ -78,6 +78,7 @@ async def extract_with_retries(extractor, item, *, gst_budget, events=None, **kw
                 # Preserve unrelated uncertainty; a retry cannot clear the initial review flag.
                 result["needs_human_review"] = bool(result.get("needs_human_review") or candidate.get("needs_human_review"))
             attempts.append({"attempt": retries, "target_fields": list(missing), "recovered_fields": recovered,
+                             "transport_attempts": candidate.get("transport_attempts", []),
                              "cached": bool(candidate.get("cached")), "source": candidate.get("source"), "enhanced_image": enhanced,
                              "readings": {key: (candidate.get("extracted_fields") or {}).get(key) for key in missing}})
             event["message"] = f"{slot}: recovered {', '.join(recovered) or 'no fields'}"

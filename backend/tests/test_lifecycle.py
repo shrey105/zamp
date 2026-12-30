@@ -2,10 +2,12 @@
 import json
 from dataclasses import replace
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from backend.app.db import connect
+from backend.app import gemini
 from backend.app.main import create_app
 from backend.tests.auth_helpers import ReviewerClient, TEST_PASSWORD
 from backend.tests.test_api import make_settings, sample_pdf
@@ -297,7 +299,71 @@ def test_selective_recovery_preserves_successes_and_case(tmp_path, monkeypatch):
         assert client.post(f"/api/submissions/{rid}/reopen",json={"mode":"recover","reason":"not needed"}).status_code == 409
 
 
-def test_interruption_checkpoints_before_next_read(tmp_path, monkeypatch):
+def test_timeout_recovery_after_restart(tmp_path, monkeypatch):
+    config = replace(make_settings(tmp_path), mock_mode=False, gemini_api_key="test-only")
+    calls, attempts, waits = [], [], []
+
+    async def timeout(*args):
+        attempts.append(1)
+        raise httpx.ReadTimeout("injected")
+
+    async def wait(delay):
+        waits.append(delay)
+
+    async def extract(content, media_type, slot, **kwargs):
+        calls.append((slot, kwargs["force_extract"]))
+        if slot == "company_pan" and not kwargs["force_extract"]:
+            return await gemini.classify_and_extract(content, media_type, slot, **kwargs)
+        return await fake_extract(FORM)(content, media_type, slot, **kwargs)
+
+    async def no_advisory(*args, **kwargs):
+        return {}
+
+    monkeypatch.setattr(gemini, "_generate_once", timeout)
+    monkeypatch.setattr(gemini, "_wait_before_retry", wait)
+    monkeypatch.setattr("backend.app.automation_service.draft_aop_json", no_advisory)
+    monkeypatch.setattr("backend.app.lifecycle.classify_and_extract", extract)
+    with ReviewerClient(create_app(config)) as client:
+        sid = saved(client)
+        before = run(client, sid)
+        assert len(attempts) == 3 and len(waits) == 2
+        assert len(calls) == 7 and before["saved_document_count"] == 6
+        failure, = before["technical_failures"]
+        assert (failure["slot"], failure["error_code"], failure["attempt_count"]) == ("company_pan", "timeout", 3)
+        assert not before["vendor_messages"] and not before["active_resubmit_link"]
+        response = client.post(f"/api/submissions/{sid}/resubmit-link", json={"reviewer_name": "Reviewer"})
+        assert response.status_code == 400 and "technical" in response.json()["detail"]
+    with ReviewerClient(create_app(config)) as client:
+        result = run(client, reopen(client, sid, "recover")["id"])
+        assert calls[7:] == [("company_pan", True)]
+        assert result["status"] == "approved" and result["saved_document_count"] == 7
+        assert sum(d["is_inherited"] for d in result["documents"]) == 6
+        assert detail(client, sid)["documents"] == before["documents"]
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_document_uncertainty_keeps_one_review(tmp_path, monkeypatch, missing):
+    async def extract(content, media_type, slot, **kwargs):
+        result = await fake_extract(FORM)(content, media_type, slot, **kwargs)
+        if slot == "company_pan":
+            result["needs_human_review"] = True
+            if missing:
+                result["extracted_fields"].pop("pan")
+        return result
+
+    monkeypatch.setattr("backend.app.lifecycle.classify_and_extract", extract)
+    with ReviewerClient(create_app(make_settings(tmp_path))) as client:
+        result = run(client, saved(client))
+        assert result["status"] == "needs_review"
+        review, = [c for c in result["rule_matrix"] if c["status"] == "review"]
+        assert review["code"].startswith("evidence_fields_missing_" if missing else "stage2_review_")
+        if missing:
+            assert review["evidence"]["needs_human_review"]
+            assert result["exception_report"]["requested_slots"] == ["company_pan"]
+
+
+@pytest.mark.parametrize("direct_upload", [False, True])
+def test_interruption_checkpoints_before_next_read(tmp_path, monkeypatch, direct_upload):
     config = make_settings(tmp_path)
     calls = []
     async def interrupted(content, media_type, slot, **kwargs):
@@ -308,10 +374,18 @@ def test_interruption_checkpoints_before_next_read(tmp_path, monkeypatch):
                 assert json.loads(saved_stage["stage2_json"])["source"] == "gemini"
             raise RuntimeError("injected process interruption")
         return await fake_extract(FORM)(content, media_type, slot, **kwargs)
-    monkeypatch.setattr("backend.app.lifecycle.classify_and_extract", interrupted)
+    monkeypatch.setattr("backend.app.pipeline.classify_and_extract" if direct_upload
+                        else "backend.app.lifecycle.classify_and_extract", interrupted)
     with ReviewerClient(create_app(config)) as client:
-        sid = saved(client)
-        first = run(client,sid)
+        if direct_upload:
+            files = {slot: (slot + ".pdf", sample_pdf(slot), "application/pdf") for slot in ALWAYS_REQUIRED_SLOTS}
+            response = client.post("/api/submissions?live=true", data={"metadata_json": json.dumps(META)}, files=files)
+            assert response.status_code == 202
+            sid = response.json()["id"]
+            first = detail(client, sid)
+        else:
+            sid = saved(client)
+            first = run(client,sid)
         assert first["status"] == "processing_failed"
         assert first["saved_document_count"] == 1
         assert first["pending_document_count"] == 6

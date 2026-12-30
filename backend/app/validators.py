@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import re
 from collections import Counter
 from collections.abc import Iterable
@@ -83,6 +84,16 @@ def normalize_identifier(value: Any) -> str:
 
 def normalize_name(value: Any) -> str:
     return " ".join(re.findall(r"[a-z0-9]+", str(value or "").casefold()))
+
+
+def _expand_company_suffix(name: str) -> str:
+    # Only expand a terminal legal form after a company name.
+    return re.sub(r" (?:pvt|private) (?:ltd|limited)$", " private limited", name)
+
+
+def vendor_key(pan: str | None) -> str | None:
+    value = (pan or "").strip().upper()
+    return hashlib.sha256(value.encode()).hexdigest() if is_valid_pan(value) else None
 
 
 def is_valid_pan(pan: str) -> bool:
@@ -460,7 +471,24 @@ def evaluate_rule_matrix(
         for value in (aliases.get("bank_holders") or [])
         if isinstance(value, str) and normalize_name(value)
     }
+    # The flat lists are also the legacy display catalog. Never use a scoped
+    # entry as global permission, even when the new submission lacks a PAN.
+    scope = vendor_key(effective_metadata.get("pan"))
+    learned = {"legal_name": {}, "bank_holder_alias": {}}
+    for entry in aop_config.get("verified_aliases", []):
+        if not entry.get("vendor_key"):
+            continue
+        for field, catalog in (("legal_name", legal_aliases), ("bank_holder_alias", bank_aliases)):
+            alias = normalize_name(entry.get(field))
+            if alias:
+                catalog.discard(alias)
+                if scope == entry["vendor_key"]:
+                    learned[field][alias] = entry["source_submission_id"]
+
+    used = {}
+    flagged_names, flagged_holders = set(), set()
     identity_outcomes: list[str] = []
+    conflicting_slots: set[str] = set()
     bank_identity_outcomes: list[str] = []
     for document in evidence_docs:
         if strict_form and document["slot"] == "cbre_vendor_form":
@@ -469,7 +497,7 @@ def evaluate_rule_matrix(
         candidate_name = _first_value(fields, "legal_name", "company_name", "vendor_name")
         if candidate_name and legal_name:
             expected, candidate = normalize_name(legal_name), normalize_name(candidate_name)
-            if candidate == expected or candidate in legal_aliases:
+            if _expand_company_suffix(candidate) == _expand_company_suffix(expected) or candidate in legal_aliases:
                 identity_outcomes.append("pass")
             else:
                 ratio = SequenceMatcher(None, expected, candidate).ratio()
@@ -480,6 +508,13 @@ def evaluate_rule_matrix(
                     if ratio >= float(thresholds["legal_name_review_floor"])
                     else "fail"
                 )
+                if identity_outcomes[-1] != "pass" and candidate in learned["legal_name"]:
+                    identity_outcomes[-1] = "pass"
+                    used["identity_name_match"] = learned["legal_name"][candidate]
+                if identity_outcomes[-1] != "pass":
+                    flagged_names.add(candidate_name)
+                if identity_outcomes[-1] == "fail":
+                    conflicting_slots.add(document["slot"])
         candidate_holder = _first_value(fields, "bank_holder", "bank_account_holder", "account_holder")
         trade_name_matches = (
             document.get("slot") == "bank_certificate"
@@ -515,12 +550,27 @@ def evaluate_rule_matrix(
                     if ratio >= float(thresholds["bank_name_review_floor"])
                     else "fail"
                 )
+                if bank_identity_outcomes[-1] != "pass" and candidate_holder_norm in learned["bank_holder_alias"]:
+                    bank_identity_outcomes[-1] = "pass"
+                    used["bank_holder_match"] = learned["bank_holder_alias"][candidate_holder_norm]
+                if bank_identity_outcomes[-1] != "pass":
+                    flagged_holders.add(candidate_holder)
     identity_status = "fail" if "fail" in identity_outcomes else "review" if "review" in identity_outcomes or not identity_outcomes else "pass"
     bank_identity_status = "fail" if "fail" in bank_identity_outcomes else "review" if "review" in bank_identity_outcomes or not bank_identity_outcomes else "pass"
     if identity_outcomes or not suppress_missing:
-        add("identity_name_match", identity_status, "error" if identity_status == "fail" else "warning", "Document names match the legal name or approved AOP alias" if identity_status == "pass" else "Legal-name identity needs reviewer attention")
+        add("identity_name_match", identity_status, "error" if identity_status == "fail" else "warning",
+            "Document names match the legal name or approved AOP alias" if identity_status == "pass"
+            else "Legal-name identity needs reviewer attention", conflicting_slots=sorted(conflicting_slots))
     if bank_identity_outcomes or not suppress_missing:
         add("bank_holder_match", bank_identity_status, "error" if bank_identity_status == "fail" else "warning", "Bank holder matches the declared holder or approved AOP alias" if bank_identity_status == "pass" else "Bank-holder identity needs reviewer attention")
+
+    candidates = {"identity_name_match": flagged_names, "bank_holder_match": flagged_holders}
+    for check in checks:
+        if candidates.get(check["code"]):
+            check["evidence"]["flagged_names"] = sorted(candidates[check["code"]])
+        if check["status"] == "pass" and check["code"] in used:
+            check["message"] = "Matched a verified alias learned for this vendor."
+            check["evidence"]["learned_from"] = used[check["code"]]
 
     normalized_legal = normalize_name(legal_name)
     similar_vendor_names = []
@@ -563,6 +613,8 @@ def evaluate_rule_matrix(
                 else "Bank letter is within the configured age limit",
                 age_days=age_days,
                 max_age_days=max_bank_letter_age,
+                **({"learned_from": aop_config["bank_age_source"]}
+                   if aop_config.get("bank_age_source") and age_days is not None and age_days <= max_bank_letter_age else {}),
             )
 
     for document in documents:

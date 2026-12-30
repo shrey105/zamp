@@ -13,7 +13,7 @@ from pydantic import TypeAdapter, ValidationError
 from .db import connect
 from .gemini import draft_aop_json
 from .schemas import AopPatch, AddVerifiedAlias, UpdatePolicyRule, UpdateThreshold
-from .validators import evaluate_rule_matrix, route_decision
+from .validators import evaluate_rule_matrix, route_decision, vendor_key
 
 
 DEFAULT_AOP_CONFIG: dict[str, Any] = {
@@ -94,6 +94,7 @@ def _validated_ops(ops: list[dict[str, Any]] | list[AopPatch]) -> list[AopPatch]
 def apply_patch(
     base_config: dict[str, Any],
     ops: list[dict[str, Any]] | list[AopPatch],
+    *, source_metadata: dict | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     new_config = normalize_aop_config(base_config)
     validated_ops = _validated_ops(ops)
@@ -117,6 +118,11 @@ def apply_patch(
                 bank_holders.append(operation.bank_holder_alias)
                 record("aliases.bank_holders", before, bank_holders, "Verified bank-holder alias")
             entry = operation.model_dump(exclude_none=True)
+            if source_metadata is not None:
+                key = vendor_key(source_metadata.get("pan"))
+                if not key:
+                    raise ValueError("A valid vendor PAN is required to scope an alias")
+                entry["vendor_key"] = key
             entries = new_config["verified_aliases"]
             if entry not in entries:
                 before = list(entries)
@@ -131,6 +137,8 @@ def apply_patch(
             record(operation.key, before, after, operation.key.replace("_", " ").title())
         elif isinstance(operation, UpdatePolicyRule):
             before = new_config[operation.key]
+            if operation.key == "max_bank_letter_age_days":
+                new_config.pop("bank_age_source", None)
             new_config[operation.key] = operation.value
             record(operation.key, before, operation.value, operation.key.replace("_", " ").title())
 

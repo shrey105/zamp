@@ -127,7 +127,7 @@ def _generate_text(envelope: dict[str, Any]) -> str:
     candidate = candidates[0]
     reason = candidate.get("finishReason")
     if reason == "MAX_TOKENS":
-        raise GeminiResponseError("output_truncated", "Gemini reached the configured 400-token extraction output limit.")
+        raise GeminiResponseError("output_truncated", "Gemini reached the configured output limit.")
     if reason != "STOP":
         raise GeminiResponseError("incomplete_response", "Gemini did not finish the response normally.")
     parts = (candidate.get("content") or {}).get("parts") or []
@@ -213,20 +213,6 @@ async def check_gemini(content: bytes, *, enabled: bool, api_key: str, model_nam
         return {**base, "ok": True, "message": "Gemini accepted an inline PDF and returned valid structured JSON."}
     except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
         return {**base, **_diagnostic(exc)}
-
-
-def _response_text(envelope: dict[str, Any]) -> str:
-    output_text = envelope.get("output_text")
-    if isinstance(output_text, str):
-        return output_text
-    parts = [
-        part["text"]
-        for step in envelope.get("steps", [])
-        if isinstance(step, dict) and step.get("type") == "model_output"
-        for part in step.get("content", [])
-        if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str)
-    ]
-    return "\n".join(parts)
 
 
 def _normalize_response(parsed: Any, slot: str) -> dict[str, Any]:
@@ -399,22 +385,12 @@ async def classify_and_extract(
 
 async def draft_aop_json(prompt: str, *, api_key: str, model_name: str) -> dict[str, Any]:
     payload = {
-        "model": model_name,
-        "input": [{"type": "text", "text": prompt}],
-        "store": False,
-        "max_output_tokens": 1200,
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"maxOutputTokens": 1200, "responseMimeType": "application/json"},
     }
     try:
-        async with httpx.AsyncClient(timeout=45) as client:
-            response = await client.post(
-                "https://generativelanguage.googleapis.com/v1beta/interactions",
-                headers={"x-goog-api-key": api_key},
-                json=payload,
-            )
-            response.raise_for_status()
-            text = _response_text(response.json())
-        parsed = json.loads(text)
-    except (httpx.HTTPError, KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
+        parsed = await _generate_once(api_key, model_name, payload)
+    except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError, AttributeError) as exc:
         raise RuntimeError("Gemini did not return a valid JSON draft") from exc
     if not isinstance(parsed, dict):
         raise ValueError("Gemini AOP draft must be a JSON object")

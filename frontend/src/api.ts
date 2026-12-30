@@ -30,6 +30,17 @@ export interface OverridePayload {
   alias_bank_holder?: string;
 }
 
+export interface ReviewFeedback {
+  reason: string;
+  check_code: string | null;
+  decision: string | null;
+  reviewer_name: string;
+  created_at: string;
+  proposal_id: string | null;
+  proposal_status: string | null;
+  analysis: {source: string; root_cause: string | null; explanation: string; recommended_improvement: string};
+}
+
 export interface CheckResult {
   id: string;
   name: string;
@@ -110,6 +121,7 @@ export interface Submission {
   created_at?: string;
   updated_at?: string;
   checks?: CheckResult[];
+  feedback?: ReviewFeedback[];
   documents?: SubmissionDocument[];
   audit_trail?: AuditEntry[];
   audit?: AuditEntry[];
@@ -845,6 +857,12 @@ export const api = {
   async createSubmission(data: FormData): Promise<Submission> {
     const value = await request<unknown>("/submissions?live=true", { method: "POST", body: data });
     return normalizeSubmission(value);
+  },
+  async feedback(id: string, payload: {check_code: string; reason: string; reviewer_name: string}) {
+    const result = await request<unknown>(`/submissions/${encodeURIComponent(id)}/feedback`, {
+      method: "POST", body: JSON.stringify(payload),
+    });
+    return normalizeSubmission(result, id, true);
   },
   async override(id: string, payload: OverridePayload): Promise<Submission> {
     const result = await request<unknown>(`/submissions/${encodeURIComponent(id)}/override`, {
