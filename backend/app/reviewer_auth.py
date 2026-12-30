@@ -51,7 +51,8 @@ def install_auth(application, config):
         public = path in {"/api/health", "/api/auth/session", "/api/auth/login", "/api/auth/logout"}
         scoped = path.startswith("/api/resubmit/") and (len(path.split("/")) == 4 or
             (len(path.split("/")) == 5 and path.endswith("/receipt") and request.method == "GET"))
-        if not public and not scoped:
+        vendor_portal = path.startswith("/api/vendor/")
+        if not public and not scoped and not vendor_portal:
             if not configured():
                 return JSONResponse({"detail": "Set REVIEWER_PASSWORD (at least 12 characters) in backend/.env and restart."}, 503)
             if not authenticated(request):

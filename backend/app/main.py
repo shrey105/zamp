@@ -17,6 +17,7 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from .config import Settings
 from .reviewer_auth import install_auth
+from . import vendor_portal
 from .risk_assessment import initialize_risk, risk_router
 from .case_service import case_details, case_index
 from .lifecycle import (LifecycleError, create_draft, save_draft, open_revision, reserve_verification,
@@ -211,7 +212,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     files.append({"slot":slot,"content":validated.content,"media_type":validated.media_type,
                                   "original_filename":upload.filename or "upload"})
             try:
-                return save_draft(config,submission_id,metadata,files,remove_slots,remove_ids,form.get("expected_updated_at"))
+                return save_draft(config,submission_id,metadata,files,remove_slots,remove_ids,form.get("expected_updated_at"), actor="vendor" if request.url.path.startswith("/api/vendor/") else "reviewer")
             except (ValueError,TypeError) as exc:
                 if isinstance(exc,LifecycleError):
                     raise
@@ -238,15 +239,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if row and row["status"] != "duplicate_candidate":
             await complete_automation(config,submission_id,live=True)
 
-    @application.post("/api/submissions/{submission_id}/verify")
-    async def verify(submission_id: str, response: Response, background_tasks: BackgroundTasks):
-        result = reserve_verification(config,submission_id)
+    async def queue_verification(submission_id: str, response: Response, background_tasks: BackgroundTasks, *, actor="reviewer"):
+        result = reserve_verification(config,submission_id,actor=actor)
         if result["queued"]:
             with RunEvents(config.database_path,submission_id).stage("accepted","Saved documents accepted for verification"):
                 pass
             background_tasks.add_task(run_saved,submission_id)
             response.status_code = 202
         return result
+
+    @application.post("/api/submissions/{submission_id}/verify")
+    async def verify(submission_id: str, response: Response, background_tasks: BackgroundTasks):
+        return await queue_verification(submission_id, response, background_tasks)
 
     @application.post("/api/submissions", status_code=201)
     async def submit(request: Request, response: Response, background_tasks: BackgroundTasks, live: bool = False) -> dict[str, Any]:
@@ -506,6 +510,74 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ],
             "children": [dict(row) for row in children],
         }
+
+    @application.post("/api/vendor/session")
+    def vendor_session(request: Request, response: Response):
+        return vendor_portal.start_session(request, response, config)
+
+    @application.get("/api/vendor/doc-types")
+    def vendor_doc_types(request: Request):
+        vendor_portal.owner(request)
+        return doc_types()
+
+    @application.post("/api/vendor/ingestion/classify")
+    async def vendor_classify(request: Request, msme: bool = False):
+        vendor_portal.owner(request)
+        return await classify_uploads(request, msme)
+
+    @application.post("/api/vendor/submissions/drafts", status_code=201)
+    def vendor_draft(request: Request):
+        return vendor_portal.create_owned_draft(config, request)
+
+    @application.get("/api/vendor/submissions")
+    def vendor_history(request: Request):
+        allowed = vendor_portal.own_ids(config, request)
+        with connect(config.database_path) as connection:
+            rows, roots, latest = case_index(connection)
+            items = []
+            for sid in allowed:
+                row = rows[sid]
+                metadata = json.loads(row["metadata_json"])
+                docs = connection.execute("SELECT * FROM documents WHERE submission_id=?", (sid,)).fetchall()
+                processing = processing_details(row["status"], docs)["processing_status"]
+                items.append({"id": sid, "status": row["status"], "processing_status": processing,
+                    "legal_name": metadata.get("legal_name") or metadata.get("legal_name_declared", ""),
+                    "created_at": row["created_at"], "updated_at": row["updated_at"],
+                    "is_latest": latest.get(roots[sid], sid) == sid,
+                    "parent_submission_id": row["parent_submission_id"]})
+        return {"items": sorted(items, key=lambda item: item["updated_at"], reverse=True)}
+
+    @application.get("/api/vendor/submissions/{submission_id}")
+    def vendor_detail(submission_id: str, request: Request):
+        vendor_portal.require_owned(config, request, submission_id)
+        return vendor_portal.safe_detail(get_submission(submission_id), vendor_portal.own_ids(config, request))
+
+    @application.put("/api/vendor/submissions/{submission_id}/draft")
+    async def vendor_save(submission_id: str, request: Request):
+        vendor_portal.require_owned(config, request, submission_id)
+        if get_submission(submission_id)["parent_submission_id"]:
+            raise HTTPException(403, "This revision is managed by the onboarding team.")
+        return await update_draft(submission_id, request)
+
+    @application.post("/api/vendor/submissions/{submission_id}/verify")
+    async def vendor_verify(submission_id: str, request: Request, response: Response, background_tasks: BackgroundTasks):
+        vendor_portal.require_owned(config, request, submission_id)
+        if get_submission(submission_id)["parent_submission_id"]:
+            raise HTTPException(403, "This revision is managed by the onboarding team.")
+        result = await queue_verification(submission_id, response, background_tasks, actor="vendor")
+        return {k: result[k] for k in ("id", "status")}
+
+    @application.post("/api/vendor/submissions/{submission_id}/retry")
+    async def vendor_retry(submission_id: str, request: Request, response: Response, background_tasks: BackgroundTasks):
+        vendor_portal.require_owned(config, request, submission_id)
+        detail = get_submission(submission_id)
+        if not detail["is_latest"] or detail["processing_status"] not in {"technical_failure", "interrupted"} or detail["status"] in {"approved", "draft", "processing", "duplicate_candidate"}:
+            raise HTTPException(409, "Only an unfinished technical verification can be retried.")
+        revision = open_revision(config, submission_id, "recover", "Vendor retried an interrupted verification", actor="vendor")
+        if revision.get("reused"):
+            return {k: revision[k] for k in ("id", "status")}
+        result = await queue_verification(revision["id"], response, background_tasks, actor="vendor")
+        return {k: result[k] for k in ("id", "status")}
 
     @application.get("/api/documents/{document_id}/file")
     def preview_document(document_id: str) -> FileResponse:

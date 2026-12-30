@@ -20,7 +20,7 @@ python -m pip install -r backend\requirements.txt
 Copy-Item backend\.env.example backend\.env
 ```
 
-Before running the backend, set `REVIEWER_PASSWORD` in `backend/.env` to a unique password of at least 12 characters. Sign in with that password in the browser. Do not commit it or reuse the Gemini API key.
+Before running the backend, set `REVIEWER_PASSWORD` in `backend/.env` to a unique password of at least 12 characters. Sign in with that password from **Reviewer sign in** at `/reviewer`. Vendors do not need the reviewer password. Do not commit it or reuse the Gemini API key.
 
 If PowerShell blocks virtual-environment activation, run `Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass` in that terminal, then activate again.
 
@@ -49,13 +49,21 @@ npm run dev
 
 Open <http://localhost:5173>. The Vite development server proxies `/api` requests to the backend at `http://127.0.0.1:8000`.
 
-To seed the three synthetic review examples, use the dashboard's **Seed demo data** button or call:
+To seed the three synthetic review examples, sign in as a reviewer and use **Submissions → Seed demo data**. The direct API endpoint also requires a reviewer session:
 
 ```powershell
 Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/api/demo/seed
 ```
 
 The SQLite database and uploaded files are created locally under `backend\data` and `backend\uploads`.
+
+## Vendor and reviewer demo experience
+
+- The home page opens **My submissions** at `/vendor`. Start an application, upload documents individually or in bulk, confirm the proposed document types, and submit. Drafts and verification history remain accessible after refreshing or restarting the app.
+- The vendor sees simple, real stage progress (received, reading, checking, preparing result, next steps), plain-language status and any requested corrections. Technical interruptions can be retried without re-uploading files. The vendor history can include previous verification revisions.
+- The vendor portal uses a random HTTP-only, SameSite-Strict browser capability tied to roots created in that browser. It is not an email/PAN login. A clean browser or a cleared/expired cookie starts a separate empty portal; old reviewer-created cases are not claimed automatically. Scoped correction links still work independently.
+- **Reviewer sign in** opens the password-protected workspace at `/reviewer`. Reviewers can see all cases, detailed reports, evidence, AI diagnostics, exception analysis, overrides, communications, AOP learning, and the separate risk assessment module. Vendor APIs return only a limited view of browser-owned cases, and cannot access reviewer-only operations.
+- This is a local case-study demo, not production account management. No new external services or credentials are required.
 
 ## Reviewer workflows
 

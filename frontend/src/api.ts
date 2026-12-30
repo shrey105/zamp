@@ -305,7 +305,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       // Keep the response text when it is not JSON.
     }
-    if (response.status === 401 && !path.startsWith("/auth/") && !path.startsWith("/resubmit/")) {
+    if (response.status === 401 && !path.startsWith("/auth/") && !path.startsWith("/resubmit/") && !path.startsWith("/vendor/")) {
       window.dispatchEvent(new Event("zamp-auth-required"));
     }
     throw new ApiError(detail || `Request failed (${response.status})`, response.status);
@@ -803,7 +803,7 @@ export const api = {
   async verifyDraft(id:string): Promise<Submission> {
     return normalizeSubmission(await request<unknown>(`/submissions/${encodeURIComponent(id)}/verify`,{method:"POST"}));
   },
-  resubmitReceipt: (token:string) => request<{child_submission_id:string;status:string;updated_at:string}>(`/resubmit/${encodeURIComponent(token)}/receipt`),
+  resubmitReceipt: (token:string) => request<{child_submission_id:string;status:string;updated_at:string;run_events?:RunEvent[]}>(`/resubmit/${encodeURIComponent(token)}/receipt`),
 
   async documentTypes(): Promise<DocumentType[]> {
     const value = await request<unknown>("/doc-types");
@@ -949,3 +949,17 @@ export function statusTone(value?: string): string {
   if (/review|manual|override|warning|pending|running|process|incomplete/.test(status)) return "warn";
   return "neutral";
 }
+
+export type VendorCorrection = {url:string; required_slots:string[]; slot_reasons:Record<string,string[]>};
+export type VendorSubmission = Submission & {correction?:VendorCorrection; next_step_reasons?:string[]; duplicate_matches?:{id:string;status:string}[]};
+export const vendorApi = {
+  session: () => request<{ready:boolean}>("/vendor/session", {method:"POST"}),
+  async createDraft(): Promise<Submission> {return normalizeSubmission(await request("/vendor/submissions/drafts",{method:"POST"}));},
+  async saveDraft(id:string, data:FormData): Promise<Submission> {return normalizeSubmission(await request(`/vendor/submissions/${encodeURIComponent(id)}/draft`,{method:"PUT",body:data}));},
+  async verifyDraft(id:string): Promise<Submission> {return normalizeSubmission(await request(`/vendor/submissions/${encodeURIComponent(id)}/verify`,{method:"POST"}));},
+  async retry(id:string): Promise<Submission> {return normalizeSubmission(await request(`/vendor/submissions/${encodeURIComponent(id)}/retry`,{method:"POST"}));},
+  async submission(id:string): Promise<VendorSubmission> {return normalizeSubmission(await request(`/vendor/submissions/${encodeURIComponent(id)}`)) as VendorSubmission;},
+  async submissions(): Promise<Submission[]> {const result=await request<{items:unknown[]}>("/vendor/submissions");return result.items.map(row=>normalizeSubmission(row));},
+  async documentTypes(): Promise<DocumentType[]> {return normalizeDocumentTypes(await request("/vendor/doc-types"));},
+  classifyBulk(data:FormData, msme:boolean):Promise<BulkResult> {return request(`/vendor/ingestion/classify?msme=${msme}`,{method:"POST",body:data});},
+};

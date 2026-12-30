@@ -6,11 +6,11 @@ import {
   History, LayoutDashboard, LoaderCircle, LockKeyhole, Menu, Plus, RefreshCw, Search, Shield,
   ShieldAlert, SlidersHorizontal, Upload, X,
 } from "lucide-react";
-import { Link, NavLink, Route, Routes, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { Link, NavLink, Navigate, Route, Routes, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
-  ApiError, api, defaultDocumentTypes, humanize, statusTone, type AuditEntry,
+  ApiError, api, vendorApi, defaultDocumentTypes, humanize, statusTone, type AuditEntry,
   type AopProposal, type AopResponse, type CheckResult, type DocumentType, type ResubmitInfo, type ResubmitLink, type ResubmitResult,
-  type Submission, type SubmissionDiff, type SubmissionDocument, type SubmissionMetadata, type BulkSuggestion, type GeminiHealth,
+  type Submission, type SubmissionDiff, type SubmissionDocument, type SubmissionMetadata, type BulkSuggestion, type GeminiHealth, type VendorSubmission, type RunEvent,
 } from "./api";
 
 function getId(value: Submission): string {
@@ -97,9 +97,104 @@ function Empty({ title, body, action }: { title: string; body: string; action?: 
   return <div className="empty-state"><span className="empty-icon"><FileCheck2 size={21} /></span><h3>{title}</h3><p>{body}</p>{action}</div>;
 }
 
+const vendorStatus:Record<string,{label:string; description:string; tone:string}> = {
+  draft:{label:"Draft",description:"Your documents are saved. Finish your application when ready.",tone:"neutral"},
+  processing:{label:"Checking documents",description:"We are checking the information you provided. You can leave this page and come back later.",tone:"warn"},
+  approved:{label:"Approved",description:"Your documents passed verification. No action is needed from you.",tone:"good"},
+  rejected:{label:"Not approved",description:"Some information could not be verified. Follow the next steps below.",tone:"bad"},
+  pending_resubmit:{label:"Action needed",description:"Please provide the requested documents to continue.",tone:"warn"},
+  incomplete:{label:"Documents missing",description:"Your application is missing required documents.",tone:"warn"},
+  needs_review:{label:"Under review",description:"The onboarding team needs to review your application. We will show any requested corrections here.",tone:"warn"},
+  duplicate_candidate:{label:"Possible existing application",description:"These details may already be registered. Continue an existing application if available, or contact the onboarding team.",tone:"warn"},
+  processing_failed:{label:"Verification interrupted",description:"Your files are saved. You can retry the check without uploading them again.",tone:"warn"},
+};
+function vendorState(status?:string, processing?:unknown) {
+  if(processing==="technical_failure"||processing==="interrupted") return vendorStatus.processing_failed;
+  return vendorStatus[status??""]??{label:humanize(status),description:"Check back for updates.",tone:"neutral"};
+}
+function VendorBadge({row}:{row:Submission}) {
+  const state=vendorState(row.status,row.processing_status);
+  return <span className={`badge badge-${state.tone}`}><span className="badge-dot"/>{state.label}</span>;
+}
+function VendorWorkspace() {
+  const [ready,setReady]=useState(false),[error,setError]=useState("");
+  const pending=useRef<ReturnType<typeof vendorApi.session>|null>(null);
+  useEffect(()=>{let active=true;pending.current??=vendorApi.session();void pending.current.then(()=>{if(active)setReady(true);}).catch(e=>{if(active)setError(e.message);});return()=>{active=false;}},[]);
+  return <div className="vendor-shell">
+     <header className="vendor-nav"><div className="vendor-nav-inner"><Link className="brand" to="/vendor"><span className="brand-symbol"><Shield size={21}/></span><span><strong>Zamp</strong><small>VENDOR PORTAL</small></span></Link><nav><NavLink end to="/vendor">My submissions</NavLink><Link to="/reviewer" className="reviewer-entry"><LockKeyhole size={15}/>Reviewer sign in</Link></nav></div></header>
+     <main className="vendor-content">{error?<ErrorNotice message={error} retry={()=>window.location.reload()}/>:!ready?<Loading label="Opening your portal…"/>:<Routes>
+       <Route path="/vendor" element={<VendorHistory/>}/>
+       <Route path="/vendor/submit" element={<NewDraft vendor/>}/>
+       <Route path="/vendor/submit/:id" element={<DraftRoute vendor/>}/>
+       <Route path="/vendor/submissions/:id" element={<VendorRunRoute/>}/>
+       <Route path="*" element={<Navigate to="/vendor" replace/>}/>
+     </Routes>}</main>
+     <footer className="vendor-bottom">Zamp · Vendor onboarding <span>Demo portal · Access is saved in this browser</span></footer>
+  </div>;
+}
+function VendorHistory() {
+  const [rows,setRows]=useState<Submission[]|null>(null),[error,setError]=useState("");
+  const [all,setAll]=useState(false);
+  const load=useCallback(async()=>{try{setRows(await vendorApi.submissions());setError("");}catch(e){setError((e as Error).message);}},[]);
+  useEffect(()=>{void load();const timer=window.setInterval(load,3000);return()=>window.clearInterval(timer);},[load]);
+  const current=(rows??[]).filter(r=>r.is_latest!==false), shown=all?(rows??[]):current;
+  const href=(row:Submission)=>`/vendor/${row.status==="draft"&&!row.parent_submission_id?"submit":"submissions"}/${encodeURIComponent(row.id)}`;
+  return <>
+    <div className="vendor-welcome"><div><h1>My submissions</h1><p>Apply to become a vendor, track your verification and respond to document requests.</p></div><Link className="button button-primary" to="/vendor/submit"><Plus size={18}/>New application</Link></div>
+    {error&&<ErrorNotice message={error} retry={()=>void load()}/>}
+    {rows&&<div className="vendor-summary">{[[current.length,"Applications"],[current.filter(r=>["draft","processing","needs_review"].includes(r.status??"")&&!["technical_failure","interrupted"].includes(String(r.processing_status))).length,"In progress"],[current.filter(r=>r.status==="approved").length,"Approved"],[current.filter(r=>["incomplete","pending_resubmit","rejected","processing_failed","duplicate_candidate"].includes(r.status??"")||["technical_failure","interrupted"].includes(String(r.processing_status))).length,"Needs attention"]].map(([value,label])=><div key={String(label)}><strong>{value}</strong><span>{label}</span></div>)}</div>}
+    <section className="panel vendor-history"><div className="vendor-panel-title"><h2>Application history</h2><label className="field-check"><input type="checkbox" checked={all} onChange={e=>setAll(e.target.checked)}/>Show previous runs</label></div>
+    {!rows?<Loading/>:shown.length?shown.map(row=><Link key={row.id} className="vendor-history-row" to={href(row)}><span className="vendor-file-icon"><FileText size={22}/></span><div><b>{getName(row)==="Unnamed vendor"?"Vendor application":getName(row)}</b><small>{dateLabel(row.updated_at??row.created_at)} · {row.id.slice(0,8)}{row.is_latest===false?" · Previous run":""}</small></div><VendorBadge row={row}/><span className="vendor-row-action">{row.status==="draft"&&!row.parent_submission_id?"Continue":"View"} <ArrowRight size={15}/></span></Link>):<Empty title="Start your first application" body="Have your company registration, tax documents, completed vendor form and banking documents ready." action={<Link to="/vendor/submit" className="button button-primary">Start application <ArrowRight size={16}/></Link>}/>}
+    </section>
+  </>;
+}
+const stages = [
+  {keys:["accepted"], label:"Documents received",description:"Save your uploaded documents."},
+  {keys:["reuse","extraction","extraction_retry"],label:"Reading documents",description:"Read your company and banking information."},
+  {keys:["rule_matrix"],label:"Checking information",description:"Compare details across the submitted documents."},
+  {keys:["exception_resolution"],label:"Preparing result",description:"Identify any corrections or review needed."},
+  {keys:["vendor_communication"],label:"Preparing next steps",description:"Record the outcome and any document requests."},
+];
+function VendorStages({events,status}:{events:RunEvent[];status?:string}) {
+  return <section className="panel vendor-stages" aria-label="Live verification progress"><div className="vendor-panel-title"><h2>Verification progress</h2>{status==="processing"||events.some(e=>e.status==="running")?<span className="vendor-live"><span/>Live</span>:null}</div>
+  <ol>{stages.map((stage,i)=>{
+    const found=events.filter(e=>stage.keys.includes(e.stage));
+    const last=found[found.length-1];const later=events.some(e=>stages.slice(i+1).some(s=>s.keys.includes(e.stage)));
+    // Multiple documents share one stage: completion is only known when a later stage starts.
+    const active=found.some(e=>e.status==="running")||(i===1&&!!last&&!later&&status==="processing");
+    const failed=!active&&found.some(e=>e.status==="failed");
+    const state=active?"active":failed?"failed":last?"done":"waiting";
+    return <li key={stage.label} className={`vendor-stage ${state}`}><span className="vendor-stage-icon">{state==="done"?<Check size={18}/>:state==="active"?<LoaderCircle className="spin" size={18}/>:state==="failed"?<ShieldAlert size={18}/>:<span>{i+1}</span>}</span><div><b>{stage.label}</b><small>{stage.description}</small></div><span className="vendor-stage-status">{active?"In progress":failed?"Issue encountered":last?"Completed":"Not started"}</span></li>;
+  })}</ol></section>;
+}
+function VendorRunRoute(){const {id}=useParams();return <VendorRun key={id}/>;}
+function VendorRun() {
+  const {id=""}=useParams();const navigate=useNavigate();
+  const [row,setRow]=useState<VendorSubmission|null>(null),[error,setError]=useState(""),[retrying,setRetrying]=useState(false);
+  useEffect(()=>{let alive=true;const poll=async()=>{try{const next=await vendorApi.submission(id);if(!alive)return;setRow(next);setError("");}catch(e){if(alive)setError((e as Error).message);}};void poll();const t=window.setInterval(poll,2000);return()=>{alive=false;window.clearInterval(t);}},[id]);
+  const retry=async()=>{setRetrying(true);try{const next=await vendorApi.retry(id);navigate(`/vendor/submissions/${next.id}`);}catch(e){setError((e as Error).message);}finally{setRetrying(false);}};
+  if(!row)return error?<ErrorNotice message={error}/>:<Loading/>;
+  const state=vendorState(row.status,row.processing_status), correction=row.correction;
+  const technical=row.processing_status==="technical_failure"||row.processing_status==="interrupted";
+  return <><Link className="back-button" to="/vendor"><ArrowLeft size={16}/>My submissions</Link><div className="vendor-welcome"><div><h1>{getName(row)==="Unnamed vendor"?"Your application":getName(row)}</h1><p>Reference {id.slice(0,8)} · Updated {dateLabel(row.updated_at)}</p></div><VendorBadge row={row}/></div>
+  {error&&<ErrorNotice message={error}/>}
+  <section className={`vendor-outcome ${state.tone}`}><span className="vendor-outcome-icon">{state.tone==="good"?<BadgeCheck size={31}/>:row.status==="processing"?<LoaderCircle className="spin" size={28}/>:<CircleHelp size={28}/>}</span><div><h2>{state.label}</h2><p>{row.status==="draft"&&row.parent_submission_id?"The onboarding team is preparing an update for this application.":state.description}</p>
+    {row.is_latest===false&&row.latest_submission_id&&<Link className="button button-primary" to={`/vendor/submissions/${row.latest_submission_id}`}>View latest run <ArrowRight size={15}/></Link>}
+    {row.status==="draft"&&!row.parent_submission_id&&<Link className="button button-primary" to={`/vendor/submit/${id}`}>Continue application <ArrowRight size={15}/></Link>}
+    {row.is_latest!==false&&technical&&row.status!=="approved"&&<button className="button button-primary" disabled={retrying} onClick={()=>void retry()}>{retrying?"Retrying…":"Retry verification"} <RefreshCw size={15}/></button>}
+    {row.duplicate_matches?.map(match=><Link key={match.id} className="button button-secondary" to={`/vendor/${match.status==="draft"?"submit":"submissions"}/${match.id}`}>Open existing application <ArrowRight size={15}/></Link>)}</div></section>
+    {!correction&&row.is_latest!==false&&!technical&&["rejected","needs_review","pending_resubmit","incomplete"].includes(row.status??"")&&<section className="panel vendor-corrections"><div className="vendor-panel-title"><h2>What happens next?</h2></div>{!!row.next_step_reasons?.length&&<ul className="vendor-reason-list">{row.next_step_reasons.map(reason=><li key={reason}>{reason}</li>)}</ul>}<p>The onboarding team will review the outcome. Check this page for document requests or contact your onboarding representative.</p></section>}
+    {correction&&row.is_latest!==false&&<section className="panel vendor-corrections"><div className="vendor-panel-title"><h2>Documents to update</h2><span className="badge badge-warn">{correction.required_slots.length} requested</span></div>{correction.required_slots.map(slot=><div className="vendor-correction-row" key={slot}><FileText size={20}/><div><b>{defaultDocumentTypes.find(t=>t.id===slot)?.name??humanize(slot)}</b><ul>{(correction.slot_reasons[slot]??["Please upload an updated copy."]).map((reason,i)=><li key={i}>{reason}</li>)}</ul></div></div>)}<Link className="button button-primary" to={correction.url}>Upload requested documents <ArrowRight size={16}/></Link><p>Other documents will be retained.</p></section>}
+    <VendorStages events={row.run_events??[]} status={row.status}/>
+    <section className="panel vendor-files"><div className="vendor-panel-title"><h2>Documents on file</h2><span>{row.documents?.length??0} files</span></div>{row.documents?.map(doc=><div key={doc.id}><FileText size={17}/><span>{doc.filename??doc.name}</span><Check size={16}/></div>)}{!row.documents?.length&&<p>No documents uploaded yet.</p>}</section>
+  </>;
+}
+
 function App() {
   const location = useLocation();
   if (location.pathname.startsWith("/resubmit/")) return <Routes><Route path="/resubmit/:token" element={<ResubmitPortal />} /></Routes>;
+  if (location.pathname === "/") return <Navigate to="/vendor" replace/>;
+  if (location.pathname === "/vendor" || location.pathname.startsWith("/vendor/")) return <VendorWorkspace/>;
   return <ReviewerGate />;
 }
 
@@ -126,7 +221,7 @@ function ReviewerGate() {
   };
   if (session?.authenticated) return <ReviewerWorkspace onLogout={()=>void logout()}/>;
   return <div className="vendor-portal"><main className="vendor-portal-main"><section className="panel portal-card reviewer-login">
-    <span className="brand-symbol"><Shield size={22}/></span><h1>Reviewer sign in</h1><p>Sign in to reopen vendor cases, drafts and verification history.</p>
+    <span className="brand-symbol"><Shield size={22}/></span><h1>Reviewer sign in</h1><p>Sign in to review all submissions, evidence and decisions.</p><Link to="/vendor" className="quiet-link"><ArrowLeft size={14}/> Back to vendor portal</Link>
     {error && <ErrorNotice message={error} retry={!session ? ()=>void load() : undefined}/>}
     {!session && !error && <Loading label="Checking access…"/>}
     {session && !session.configured && <div className="notice notice-warn">Set REVIEWER_PASSWORD (at least 12 characters) in backend/.env and restart the backend.</div>}
@@ -139,19 +234,19 @@ function ReviewerWorkspace({ onLogout }: {onLogout:()=>void}) {
   const isRisk = useLocation().pathname.startsWith("/risk");
   return <div className="app-shell">
     <aside className={`sidebar ${mobileOpen ? "sidebar-open" : ""}`}>
-      <Link to="/" className="brand" onClick={() => setMobileOpen(false)}>
+      <Link to="/reviewer" className="brand" onClick={() => setMobileOpen(false)}>
         <span className="brand-symbol"><Shield size={19} /></span>
         <span><strong>Zamp</strong><small>VENDOR OPERATIONS</small></span>
       </Link>
       <div className="nav-caption">WORKSPACE</div>
       <nav className="main-nav">
-        <NavLink end to="/" onClick={() => setMobileOpen(false)}><LayoutDashboard size={17} />Overview</NavLink>
+        <NavLink end to="/reviewer" onClick={() => setMobileOpen(false)}><LayoutDashboard size={17} />Overview</NavLink>
         <NavLink to="/history" onClick={() => setMobileOpen(false)}><History size={17} />Submissions</NavLink>
         <NavLink to="/risk" onClick={() => setMobileOpen(false)}><ShieldAlert size={17} />Risk assessment</NavLink>
         <NavLink to="/aop" onClick={() => setMobileOpen(false)}><SlidersHorizontal size={17} />AOP rules</NavLink>
       </nav>
       <div className="sidebar-bottom">
-        <div className="support-card"><span className="support-icon"><CircleHelp size={15} /></span><div><b>Need a hand?</b><small>Contact operations support</small></div><ArrowRight size={14} /></div>
+        <Link to="/vendor" className="support-card"><span className="support-icon"><Building2 size={15}/></span><div><b>Vendor portal</b><small>Open vendor experience</small></div><ArrowRight size={14}/></Link>
         <div className="user-chip"><span className="avatar">ZO</span><span><b>Zamp Operations</b><small>Verification team</small></span><button className="text-button" onClick={onLogout}>Sign out</button></div>
       </div>
     </aside>
@@ -164,7 +259,7 @@ function ReviewerWorkspace({ onLogout }: {onLogout:()=>void}) {
       </header>
       <main className="content">
         <Routes>
-          <Route path="/" element={<Overview />} />
+          <Route path="/reviewer" element={<Overview />} />
           <Route path="/submit" element={<NewDraft />} />
           <Route path="/submit/:id" element={<DraftRoute />} />
           <Route path="/resubmit/:token" element={<ResubmitPortal />} />
@@ -277,24 +372,26 @@ function HistoryPage() {
   </>;
 }
 
-function NewDraft() {
+function NewDraft({vendor=false}:{vendor?:boolean}) {
+  const client=vendor?vendorApi:api; const prefix=vendor?"/vendor":"";
   const navigate=useNavigate();
   const pending=useRef<Promise<Submission>|null>(null);
   const [error,setError]=useState("");
   useEffect(()=>{
     let active=true;
-    pending.current ??= api.createDraft();
-    void pending.current.then(d=>{if(active) navigate(`/submit/${encodeURIComponent(d.id)}`,{replace:true});})
+    pending.current ??= client.createDraft();
+    void pending.current.then(d=>{if(active) navigate(`${prefix}/submit/${encodeURIComponent(d.id)}`,{replace:true});})
       .catch(err=>{if(active)setError((err as Error).message);});
     return ()=>{active=false;};
-  },[navigate]);
+  },[navigate,client,prefix]);
   return error?<ErrorNotice message={error}/>:<Loading label="Creating saved draft…"/>;
 }
 
-function DraftRoute() { const { id }=useParams(); return <SubmissionForm key={id}/>; }
+function DraftRoute({vendor=false}:{vendor?:boolean}) { const { id }=useParams(); return <SubmissionForm key={id} vendor={vendor}/>; }
 function RunRoute() { const { id }=useParams(); return <RunView key={id}/>; }
 
-function SubmissionForm() {
+function SubmissionForm({vendor=false}:{vendor?:boolean}) {
+  const client=vendor?vendorApi:api; const prefix=vendor?"/vendor":"";
   const { id } = useParams();
   const navigate = useNavigate();
   const location = useLocation();
@@ -340,7 +437,7 @@ function SubmissionForm() {
     try {
       const form = new FormData();
       selected.forEach(file => form.append("files", file));
-      const result = await api.classifyBulk(form, declaredMsme);
+      const result = await client.classifyBulk(form, declaredMsme);
       setBulkSuggestions(result.suggestions);
       setBulkMapping(Object.fromEntries(result.suggestions.map(item => [item.index, item.assigned ? item.suggested_slot : ""])));
     } catch (err) { setBulkError((err as Error).message); }
@@ -361,14 +458,14 @@ function SubmissionForm() {
   };
   useEffect(() => {
     let alive = true;
-    void api.documentTypes().then((result) => {
+    void client.documentTypes().then((result) => {
       if (!alive) return;
       if (result.length) { setTypes(result); setTypeWarning(false); }
       else { setTypeWarning(true); setTypesError("Using the standard document list because the API returned no document requirements."); }
     }).catch(() => { if (alive) { setTypeWarning(true); setTypesError("Using the standard document list because document requirements could not be loaded."); } });
-    if (resubmitId) void api.submission(resubmitId).then((result) => {
+    if (resubmitId) void client.submission(resubmitId).then((result) => {
       if (!alive) return;
-      if(result.status!=="draft") {navigate(`/submissions/${encodeURIComponent(result.id)}`,{replace:true});return;}
+      if(result.status!=="draft") {navigate(`${prefix}/submissions/${encodeURIComponent(result.id)}`,{replace:true});return;}
       setParentId(result.parent_submission_id);
       setSavedAt(String(result.updated_at??""));
       const metadataValue = result.metadata_json ?? result.metadata;
@@ -385,7 +482,7 @@ function SubmissionForm() {
       setExisting(getDocuments(result));
     }).catch((err) => alive && setError((err as Error).message)).finally(() => alive && setLoading(false));
     return () => { alive = false; };
-  }, [resubmitId,navigate]);
+  }, [resubmitId,navigate,client,prefix]);
   const msmeTypes = types.filter((type) => type.id === "udyam_cert" || type.id === "msmed_declaration");
   const msmeDocsTouched = msmeTypes.some((type) => (files[type.id]?.length ?? 0) > 0 || hasDocument(existing, type));
   const requireMsmeDocuments = declaredMsme || msmeDocsTouched;
@@ -407,8 +504,8 @@ function SubmissionForm() {
     if(!resubmitId || savingRef.current) return false;
     savingRef.current=true; setSaving(true);setError("");
     try {
-      await api.saveDraft(resubmitId,packDraft());
-      const updated=await api.submission(resubmitId);
+      await client.saveDraft(resubmitId,packDraft());
+      const updated=await client.submission(resubmitId);
       setExisting(getDocuments(updated));setFiles({});setRemoveIds([]);setDirty(false);
       setSavedAt(String(updated.updated_at??new Date().toISOString()));
       return true;
@@ -434,37 +531,37 @@ function SubmissionForm() {
     setSubmitting(true);
     try{
       if(dirty && !await save()) return;
-      const result=await api.verifyDraft(resubmitId);
-      navigate(`/${result.status==="draft"?"submit":"submissions"}/${encodeURIComponent(result.id)}`);
+      const result=await client.verifyDraft(resubmitId);
+      navigate(`${prefix}/${result.status==="draft"?"submit":"submissions"}/${encodeURIComponent(result.id)}`);
     }catch(err){setError((err as Error).message);}
     finally{setSubmitting(false);}
   };
   if (loading) return <Loading label="Loading submission details…" />;
   return <>
-    <div className="back-row"><button className="back-button" onClick={() => navigate(-1)}><ArrowLeft size={16} />Back</button></div>
-    <PageHeading eyebrow={parentId ? "VENDOR CASE · REVISION" : "NEW VENDOR · DRAFT"} title={parentId ? "Update saved vendor documents" : "Start a verification run"} description="Your draft and uploaded files are saved to the backend. You can return later from Submissions." action={<Link className="button button-secondary" to="/history">Submission history</Link>} />
+    <div className="back-row"><button className="back-button" onClick={() => vendor ? navigate("/vendor") : navigate(-1)}><ArrowLeft size={16} />Back</button></div>
+    <PageHeading eyebrow={vendor?"":parentId ? "VENDOR CASE · REVISION" : "NEW VENDOR · DRAFT"} title={vendor?"Upload your documents":parentId ? "Update saved vendor documents" : "Start a verification run"} description={vendor?"Upload clear copies of your documents. Your draft saves automatically.":"Your draft and uploaded files are saved to the backend. You can return later from Submissions."} action={!vendor&&<Link className="button button-secondary" to="/history">Submission history</Link>} />
     {error && <ErrorNotice message={error} />}
     {typeWarning && <div className="notice notice-warn"><CircleHelp size={17} />{typesError}</div>}
-    <div role="status" className={dirty?"notice notice-warn":"notice notice-success"}>{saving?"Saving draft…":dirty?"Unsaved changes":savedAt?`Draft saved · ${dateLabel(savedAt)}`:"Draft created"} {parentId&&<Link className="quiet-link" to={`/submissions/${parentId}`}>Previous verification</Link>}</div>
-    <form className="form-layout" onSubmit={(e) => void submit(e)}>
+    <div role="status" className={dirty?"notice notice-warn":"notice notice-success"}>{saving?"Saving draft…":dirty?"Unsaved changes":savedAt?`Draft saved · ${dateLabel(savedAt)}`:"Draft created"} {parentId&&<Link className="quiet-link" to={`${prefix}/submissions/${parentId}`}>Previous verification</Link>}</div>
+    <form className={vendor?"form-layout vendor-upload-form":"form-layout"} onSubmit={(e) => void submit(e)}>
       <fieldset className="form-main draft-fieldset" disabled={saving||submitting}>
         <section className="panel form-panel"><div className="form-section-heading"><span className="section-icon"><Building2 size={17} /></span><div><h2>Vendor details</h2><p>Use the completed vendor form as the source of declared information.</p></div></div>
-          <label className="field field-check"><input type="checkbox" checked={useVendorForm} disabled={Boolean(parentId)} onChange={e=>{setUseVendorForm(e.target.checked);setDirty(true);}} /><span>Extract vendor declarations from the uploaded form (recommended)</span></label>
+          <label className="field field-check"><input type="checkbox" checked={useVendorForm} disabled={Boolean(parentId)} onChange={e=>{setUseVendorForm(e.target.checked);setDirty(true);}} /><span>{vendor?"Use details from my completed vendor form (recommended)":"Extract vendor declarations from the uploaded form (recommended)"}</span></label>
           <div className="input-grid">
             {!useVendorForm && <label className="field"><span>Legal name declared <i>*</i></span><input required value={vendorName} onChange={e=>{setVendorName(e.target.value);setDirty(true);}} placeholder="e.g. Acme Services Pvt Ltd" /></label>}
             <label className="field"><span>Contact email (optional)</span><input type="email" value={email} onChange={e=>{setEmail(e.target.value);setDirty(true);}} placeholder="name@company.com" /></label>
             {!useVendorForm && <><label className="field"><span>State declared <i>*</i></span><input required value={stateDeclared} onChange={e=>{setStateDeclared(e.target.value);setDirty(true);}} placeholder="e.g. Maharashtra" /></label><label className="field field-check"><input type="checkbox" checked={declaredMsme} onChange={e=>{setDeclaredMsme(e.target.checked);setDirty(true);}} /><span>Vendor declares MSME registration</span></label></>}
           </div>
-          {useVendorForm && <p className="muted-copy">PAN, GSTIN, CIN, bank information, state and MSME declaration are read from the completed form and independently checked against the supporting documents. Include both MSME documents if applicable.</p>}
-          <div className="form-submit-row"><span>Check the configured model before uploading.</span><button type="button" className="button button-secondary" disabled={testingGemini} onClick={() => void testGemini()}>{testingGemini && <LoaderCircle className="spin" size={15} />}{testingGemini ? "Testing…" : "Test Gemini"}</button></div>
-          {geminiHealth && <div role="status" className={geminiHealth.ok ? "notice notice-success" : "notice notice-warn"}>{geminiHealth.model && <b>{geminiHealth.model}: </b>}{geminiHealth.message}{geminiHealth.error_code && <small> ({geminiHealth.error_code})</small>}</div>}
+          {useVendorForm && <p className="muted-copy">We will read your company and bank details from your completed form. Include both MSME documents if your company is registered as an MSME.</p>}
+          {!vendor&&<><div className="form-submit-row"><span>Check the configured model before uploading.</span><button type="button" className="button button-secondary" disabled={testingGemini} onClick={() => void testGemini()}>{testingGemini && <LoaderCircle className="spin" size={15} />}{testingGemini ? "Testing…" : "Test Gemini"}</button></div>
+          {geminiHealth && <div role="status" className={geminiHealth.ok ? "notice notice-success" : "notice notice-warn"}>{geminiHealth.model && <b>{geminiHealth.model}: </b>}{geminiHealth.message}{geminiHealth.error_code && <small> ({geminiHealth.error_code})</small>}</div>}</>}
         </section>
         <section className="panel form-panel"><div className="form-section-heading"><span className="section-icon"><Upload size={17} /></span><div><h2>Documents</h2><p>PDF, JPG or PNG · You can upload multiple files where specified.</p></div><span className="form-count">{completeCount}/{requiredCount} required</span></div>
           {!parentId && <div className="bulk-ingestion">
             <div className="bulk-heading"><div><h3>Smart bulk upload</h3><p>Upload several documents at once. Review proposed slots before they are used.</p></div><label className="button button-secondary"><Upload size={15} />Choose files<input type="file" multiple accept=".pdf,.jpg,.jpeg,.png" className="bulk-file-input" disabled={classifying} onChange={e => { void classify(Array.from(e.target.files ?? [])); e.currentTarget.value = ""; }} /></label></div>
             {classifying && <Loading label="Classifying uploaded documents…" />}
             {bulkError && <div className="inline-error">{bulkError}</div>}
-            {bulkSuggestions.length > 0 && <div className="bulk-mappings">{bulkSuggestions.map(item => <div key={item.index} className="bulk-mapping"><div><b>{item.filename}</b><small>{humanize(item.source)} · {item.reason}</small></div><select aria-label={`Document slot for ${item.filename}`} value={bulkMapping[item.index] ?? ""} onChange={e => setBulkMapping(old => ({ ...old, [item.index]: e.target.value }))}><option value="">Choose document type</option>{types.map(type => <option key={type.id} value={type.id}>{type.name}</option>)}<option value="skip">Exclude this file</option></select></div>)}
+            {bulkSuggestions.length > 0 && <div className="bulk-mappings">{bulkSuggestions.map(item => <div key={item.index} className="bulk-mapping"><div><b>{item.filename}</b><small>{vendor?(item.assigned?"Suggested document type":"Choose a document type"):`${humanize(item.source)} · ${item.reason}`}</small></div><select aria-label={`Document slot for ${item.filename}`} value={bulkMapping[item.index] ?? ""} onChange={e => setBulkMapping(old => ({ ...old, [item.index]: e.target.value }))}><option value="">Choose document type</option>{types.map(type => <option key={type.id} value={type.id}>{type.name}</option>)}<option value="skip">Exclude this file</option></select></div>)}
               <p className="muted-copy">Check suggested types carefully; uncertain or duplicate assignments need your input. Multi-document PDFs should be split manually.</p><button type="button" className="button button-primary" onClick={applyBulk}>Confirm mapping</button></div>}
             {bulkFiles.length > 0 && !classifying && <button type="button" className="text-button" onClick={() => { setBulkFiles([]); setBulkSuggestions([]); setBulkMapping({}); setBulkError(""); }}>Clear batch</button>}
           </div>}
@@ -473,7 +570,7 @@ function SubmissionForm() {
         {completeCount < requiredCount && <label className="field field-check incomplete-option"><input type="checkbox" checked={allowIncomplete} onChange={e => setAllowIncomplete(e.target.checked)} /><span>Submit incomplete package and receive a request for missing documents</span></label>}
         <div className="form-submit-row"><span><Shield size={14} />Files are sent securely to the verification service.</span><button type="button" className="button button-secondary" onClick={()=>void save()} disabled={!dirty||saving||classifying||bulkFiles.length>0}>Save draft</button><button className="button button-primary" disabled={submitting || saving || classifying || bulkFiles.length > 0}>{submitting ? <LoaderCircle className="spin" size={16} /> : <ArrowRight size={16} />}{submitting ? "Submitting…" : parentId ? "Verify updated documents" : "Submit for verification"}</button></div>
       </fieldset>
-      <aside className="panel form-aside"><span className="aside-shield"><Shield size={20} /></span><h3>Before you submit</h3><p>Clear, current documents help the verification run finish faster. Company details should match across all submitted files.</p><div className="aside-rule" /><div className="aside-key"><span className="required-dot" /><span><b>Required document</b><small>Needed to start verification</small></span></div><div className="aside-key"><span className="optional-dot" /><span><b>Optional document</b><small>Include if it applies to your business</small></span></div><div className="secure-note"><Shield size={14} />Access-controlled verification</div></aside>
+      {!vendor&&<aside className="panel form-aside"><span className="aside-shield"><Shield size={20} /></span><h3>Before you submit</h3><p>Clear, current documents help the verification run finish faster. Company details should match across all submitted files.</p><div className="aside-rule" /><div className="aside-key"><span className="required-dot" /><span><b>Required document</b><small>Needed to start verification</small></span></div><div className="aside-key"><span className="optional-dot" /><span><b>Optional document</b><small>Include if it applies to your business</small></span></div><div className="secure-note"><Shield size={14} />Access-controlled verification</div></aside>}
     </form>
   </>;
 }
@@ -503,7 +600,7 @@ function ResubmitPortal() {
   const [info, setInfo] = useState<ResubmitInfo | null>(null);
   const [files, setFiles] = useState<Record<string, File[]>>({});
   const [result, setResult] = useState<ResubmitResult | null>(null);
-  const [receipt,setReceipt]=useState<{child_submission_id:string;status:string;updated_at:string}|null>(null);
+  const [receipt,setReceipt]=useState<{child_submission_id:string;status:string;updated_at:string;run_events?:RunEvent[]}|null>(null);
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
@@ -562,16 +659,15 @@ function ResubmitPortal() {
     <header className="vendor-portal-header"><div className="brand"><span className="brand-symbol"><Shield size={19} /></span><span><strong>Zamp</strong><small>SECURE VENDOR PORTAL</small></span></div><span className="portal-secure"><Shield size={14} /> Secure document upload</span></header>
     <main className="vendor-portal-main">
       {loading ? <section className="panel portal-card"><Loading label="Loading your secure request…" /></section> : (result || receipt) ? <section className="panel portal-card portal-complete">
-        <span className="portal-success-icon"><CheckCircle2 size={24} /></span><div className="eyebrow">DOCUMENTS RECEIVED</div><h1>Thank you, {info?.legal_name ?? "vendor"}</h1><p>{result?.message??"Your corrected files were saved. You can reopen this link to check verification status."}</p>
-        {result&&<div className="portal-result-grid"><div><b>{result.docs_inherited_count}</b><span>documents carried forward</span></div><div><b>{result.docs_reprocessed_count}</b><span>documents sent for review</span></div></div>}
-        <div className="notice notice-success"><CheckCircle2 size={17} />Submission #{receipt?.child_submission_id??result?.child_submission_id} · {humanize(receipt?.status??result?.status)}</div>
-        <p>The onboarding team will contact you with the outcome or any remaining action.</p>
+        <span className="portal-success-icon"><CheckCircle2 size={24} /></span><div className="eyebrow">DOCUMENTS RECEIVED</div><h1>Thank you, {info?.legal_name ?? "vendor"}</h1><p>Your updated files are saved. You can leave this page and reopen this link to check the result.</p>
+        <div className={`notice notice-${vendorState(receipt?.status??result?.status).tone==="good"?"success":"warn"}`}>Reference {(receipt?.child_submission_id??result?.child_submission_id)?.slice(0,8)} · {vendorState(receipt?.status??result?.status).label}</div>
+        <VendorStages events={receipt?.run_events??[]} status={receipt?.status??result?.status??"processing"}/><Link to="/vendor" className="button button-secondary">My submissions <ArrowRight size={15}/></Link><p>Keep this link to check the outcome of your update.</p>
       </section> : !info ? <section className="panel portal-card"><span className="portal-error-icon"><ShieldAlert size={23} /></span><div className="eyebrow">{tokenProblem === "expired" ? "LINK EXPIRED" : tokenProblem === "used" ? "LINK ALREADY USED" : "REQUEST UNAVAILABLE"}</div><h1>{tokenProblem === "expired" ? "This resubmission link has expired" : tokenProblem === "used" ? "This resubmission link has already been used" : "This upload link is unavailable"}</h1><p>{tokenProblem === "expired" ? "The upload window has closed. Please contact your Zamp operations representative for a new link." : tokenProblem === "used" ? "This secure link has already submitted a resubmission. Contact your Zamp operations representative if you need to send another update." : "The link may be invalid or the submission is unavailable. Please contact your Zamp operations representative."}</p>{error && tokenProblem === null && <ErrorNotice message={error} />}</section> : <>
         <div className="eyebrow">SECURE RESUBMISSION · #{info.submission_id}</div><h1 className="portal-title">Update your documents</h1><p className="portal-intro">Hello {info.legal_name}. Upload only the documents requested below. Your existing submission details and other documents will be retained.</p>
         {info.expires_at && <div className="portal-expiry"><Clock3 size={15} />Link expires {dateLabel(info.expires_at)}</div>}
         {error && <ErrorNotice message={error} />}
         <form className="portal-form" onSubmit={(event) => void submit(event)}>
-          <div className="portal-counts"><div className="portal-count-verified"><CheckCircle2 size={18} /><span><b>{info.accepted_docs.length}</b><small>Verified · no action needed</small></span></div><div className="portal-count-action"><Upload size={18} /><span><b>{info.required_slots.length}</b><small>Action required · upload below</small></span></div></div>
+          <div className="portal-counts"><div className="portal-count-verified"><CheckCircle2 size={18} /><span><b>{info.accepted_docs.length}</b><small>On file · no re-upload needed</small></span></div><div className="portal-count-action"><Upload size={18} /><span><b>{info.required_slots.length}</b><small>Action required · upload below</small></span></div></div>
           <section className="panel portal-card"><div className="panel-heading"><div><h2>Requested documents</h2><p>{info.required_slots.length} requested {info.required_slots.length === 1 ? "document" : "documents"}</p></div><span className="count-pill">{info.required_slots.length}</span></div>
             <div className="portal-slot-list">{info.required_slots.map((slot) => {
               const selected = files[slot] ?? [];
@@ -590,7 +686,7 @@ function ResubmitPortal() {
             })}</div>
           </section>
           <section className="panel portal-card"><div className="panel-heading"><div><h2>Documents already on file</h2><p>These will stay with your submission unless specifically replaced.</p></div><span className="count-pill">{info.accepted_docs.length}</span></div>
-            {info.accepted_docs.length ? <ul className="portal-accepted">{info.accepted_docs.map((doc, index) => <li className="portal-verified-row" key={`${doc.doc_slot}-${index}`}><LockKeyhole size={14} /><span>{slotLabel(doc.doc_slot)}<b>Verified — no re-upload needed</b></span><small>{doc.original_filename}</small></li>)}</ul> : <p className="muted-copy">No previous documents will be carried forward.</p>}
+            {info.accepted_docs.length ? <ul className="portal-accepted">{info.accepted_docs.map((doc, index) => <li className="portal-verified-row" key={`${doc.doc_slot}-${index}`}><LockKeyhole size={14} /><span>{slotLabel(doc.doc_slot)}<b>On file — no re-upload needed</b></span><small>{doc.original_filename}</small></li>)}</ul> : <p className="muted-copy">No previous documents will be carried forward.</p>}
           </section>
           <div className="portal-submit"><span><Shield size={14} />Your files are sent securely for verification.</span><button className="button button-primary" disabled={submitting}>{submitting ? <LoaderCircle className="spin" size={16} /> : <Upload size={15} />}{submitting ? "Submitting…" : "Submit updated documents"}</button></div>
         </form>

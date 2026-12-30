@@ -28,6 +28,11 @@ CREATE TABLE IF NOT EXISTS submissions (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS vendor_portal_cases (
+    root_id TEXT PRIMARY KEY REFERENCES submissions(id) ON DELETE CASCADE,
+    owner_hash TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_vendor_portal_owner ON vendor_portal_cases(owner_hash);
 CREATE INDEX IF NOT EXISTS idx_submissions_status ON submissions(status);
 CREATE INDEX IF NOT EXISTS idx_submissions_parent ON submissions(parent_submission_id);
 CREATE TABLE IF NOT EXISTS documents (

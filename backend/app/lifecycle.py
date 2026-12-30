@@ -22,14 +22,14 @@ class LifecycleError(ValueError):
         self.status = status
 
 
-def _new_draft(connection, metadata, parent=None, reason=""):
+def _new_draft(connection, metadata, parent=None, reason="", *, actor="reviewer"):
     sid, now = str(uuid.uuid4()), utc_now()
     if parent:
         metadata = {**metadata, "parent_submission_id": parent}
     connection.execute("""INSERT INTO submissions(id,parent_submission_id,status,decision_source,metadata_json,
-                       created_at,updated_at) VALUES (?,?,'draft','reviewer',?,?,?)""",
-                       (sid, parent, json.dumps(metadata), now, now))
-    append_audit_event(connection, sid, "DRAFT_CREATED", {"parent_submission_id": parent, "reason": reason}, "reviewer")
+                       created_at,updated_at) VALUES (?,?,'draft',?,?,?,?)""",
+                       (sid, parent, actor, json.dumps(metadata), now, now))
+    append_audit_event(connection, sid, "DRAFT_CREATED", {"parent_submission_id": parent, "reason": reason}, actor)
     return sid
 
 
@@ -98,7 +98,7 @@ def _clone_documents(connection, parent, sid, *, rerun=False):
              0 if reread else 1,row["id"],utc_now()))
 
 
-def open_revision(config, submission_id, mode, reason):
+def open_revision(config, submission_id, mode, reason, *, actor="reviewer"):
     with transaction(config.database_path) as connection:
         detail = case_details(connection, submission_id)
         if not detail:
@@ -119,12 +119,12 @@ def open_revision(config, submission_id, mode, reason):
                 needs_reprocessing(json.loads(row["stage2_json"]))
                 for row in connection.execute("SELECT stage2_json FROM documents WHERE submission_id=?", (parent["id"],))):
             raise LifecycleError(409, "No failed or unfinished document extractions to recover.")
-        sid = _new_draft(connection, json.loads(parent["metadata_json"]), parent["id"], reason.strip())
+        sid = _new_draft(connection, json.loads(parent["metadata_json"]), parent["id"], reason.strip(), actor=actor)
         _clone_documents(connection, parent["id"], sid, rerun=mode == "rerun")
         # Prevent vendor links from racing with a reviewer revision.
         connection.execute("UPDATE resubmit_tokens SET status='REVOKED' WHERE submission_id=? AND status='ACTIVE'", (parent["id"],))
         append_audit_event(connection, parent["id"], "REVISION_OPENED",
-                           {"child_submission_id": sid,"mode": mode,"reason": reason.strip()}, "reviewer")
+                           {"child_submission_id": sid,"mode": mode,"reason": reason.strip()}, actor)
     return {"id": sid, "status": "draft", "reused": False}
 
 
@@ -179,7 +179,7 @@ def reserve_live_submission(config, metadata, files):
     return {"id": sid, "status": "processing", "created_at": started}
 
 
-def save_draft(config, sid, raw_metadata, files, remove_slots, remove_ids=(), expected_updated_at=None):
+def save_draft(config, sid, raw_metadata, files, remove_slots, remove_ids=(), expected_updated_at=None, *, actor="reviewer"):
     if not set(remove_slots) <= SUPPORTED_DOCUMENT_TYPES:
         raise LifecycleError(422, "Invalid document slot to remove")
     # A client may not manufacture a parent/case relationship.
@@ -220,7 +220,7 @@ def save_draft(config, sid, raw_metadata, files, remove_slots, remove_ids=(), ex
             if connection.execute("SELECT COUNT(*) FROM documents WHERE submission_id=?",(sid,)).fetchone()[0] > 32:
                 raise LifecycleError(422,"A submission can contain at most 32 files")
             connection.execute("UPDATE submissions SET metadata_json=?,updated_at=? WHERE id=?", (json.dumps(metadata),utc_now(),sid))
-            append_audit_event(connection,sid,"DRAFT_SAVED",{"changed_slots": sorted(slots | {item["slot"] for item in files}),"removed_document_ids":list(remove_ids)},"reviewer")
+            append_audit_event(connection,sid,"DRAFT_SAVED",{"changed_slots": sorted(slots | {item["slot"] for item in files}),"removed_document_ids":list(remove_ids)},actor)
     except BaseException:
         for path in paths:
             path.unlink(missing_ok=True)
@@ -281,10 +281,13 @@ def scoped_receipt(config, token):
           AND t.expires_at>?""",(token,utc_now())).fetchone()
         if not row:
             raise LifecycleError(404,"No receipt is available for this link")
-        return {"child_submission_id":row["id"],"status":row["status"],"updated_at":row["updated_at"]}
+        from .vendor_portal import public_stages
+        events = [dict(event) for event in connection.execute("SELECT * FROM run_events WHERE submission_id=? ORDER BY id", (row["id"],))]
+        return {"child_submission_id":row["id"],"status":row["status"],"updated_at":row["updated_at"],
+                "run_events":public_stages(events)}
 
 
-def reserve_verification(config, sid):
+def reserve_verification(config, sid, *, actor="reviewer"):
     with transaction(config.database_path) as connection:
         row = connection.execute("SELECT * FROM submissions WHERE id=?",(sid,)).fetchone()
         if not row:
@@ -304,10 +307,10 @@ def reserve_verification(config, sid):
             if matches:
                 connection.execute("UPDATE submissions SET status='duplicate_candidate',stage2_summary_json=?,updated_at=? WHERE id=?",
                                   (json.dumps({"duplicate_candidates":matches,"source":"existing_vendor_lookup"}),utc_now(),sid))
-                append_audit_event(connection,sid,"EXISTING_VENDOR_FOUND",{"candidates":matches},"reviewer")
+                append_audit_event(connection,sid,"EXISTING_VENDOR_FOUND",{"candidates":matches},actor)
                 return {"id":sid,"status":"duplicate_candidate","queued":False,"duplicate_candidates":matches}
         connection.execute("UPDATE submissions SET status='processing',updated_at=? WHERE id=?", (utc_now(),sid))
-        append_audit_event(connection,sid,"VERIFICATION_QUEUED",{"document_count":len(docs)},"reviewer")
+        append_audit_event(connection,sid,"VERIFICATION_QUEUED",{"document_count":len(docs)},actor)
     return {"id":sid,"status":"processing","queued":True}
 
 
