@@ -168,3 +168,7 @@ python evaluation/run_evaluation.py
 For the real extraction path start with `python evaluation/run_evaluation.py --mode live --case TC_001`.
 It uses your existing Gemini configuration. The offline run never calls Gemini,
 modifies your vendor database, or sends email.
+
+## Standalone vendor risk assessment
+
+See [RISK_ASSESSMENT.md](RISK_ASSESSMENT.md) for the hybrid AI/RAG workflow, reusable synthetic documents, autonomous recommendations and isolated live smoke tests.

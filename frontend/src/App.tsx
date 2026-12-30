@@ -1,3 +1,4 @@
+import RiskAssessment from "./RiskAssessment";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
   Activity, ArrowDownUp, ArrowLeft, ArrowRight, ArrowUpRight, BadgeCheck, Building2, Check, Copy,
@@ -135,6 +136,7 @@ function ReviewerGate() {
 
 function ReviewerWorkspace({ onLogout }: {onLogout:()=>void}) {
   const [mobileOpen,setMobileOpen] = useState(false);
+  const isRisk = useLocation().pathname.startsWith("/risk");
   return <div className="app-shell">
     <aside className={`sidebar ${mobileOpen ? "sidebar-open" : ""}`}>
       <Link to="/" className="brand" onClick={() => setMobileOpen(false)}>
@@ -145,6 +147,7 @@ function ReviewerWorkspace({ onLogout }: {onLogout:()=>void}) {
       <nav className="main-nav">
         <NavLink end to="/" onClick={() => setMobileOpen(false)}><LayoutDashboard size={17} />Overview</NavLink>
         <NavLink to="/history" onClick={() => setMobileOpen(false)}><History size={17} />Submissions</NavLink>
+        <NavLink to="/risk" onClick={() => setMobileOpen(false)}><ShieldAlert size={17} />Risk assessment</NavLink>
         <NavLink to="/aop" onClick={() => setMobileOpen(false)}><SlidersHorizontal size={17} />AOP rules</NavLink>
       </nav>
       <div className="sidebar-bottom">
@@ -156,7 +159,7 @@ function ReviewerWorkspace({ onLogout }: {onLogout:()=>void}) {
     <div className="main-column">
       <header className="topbar">
         <button className="mobile-menu" aria-label="Open navigation" onClick={() => setMobileOpen(!mobileOpen)}><Menu size={19} /></button>
-        <div className="breadcrumb"><span>Vendor operations</span><span className="crumb-slash">/</span><strong>Verification pipeline</strong></div>
+        <div className="breadcrumb"><span>Vendor operations</span><span className="crumb-slash">/</span><strong>{isRisk ? "Risk assessment" : "Verification pipeline"}</strong></div>
         <div className="topbar-right"><span className="environment"><span />SYSTEM OPERATIONAL</span><span className="topbar-divider" /><span className="top-date">{new Date().toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })}</span></div>
       </header>
       <main className="content">
@@ -167,11 +170,12 @@ function ReviewerWorkspace({ onLogout }: {onLogout:()=>void}) {
           <Route path="/resubmit/:token" element={<ResubmitPortal />} />
           <Route path="/submissions/:id" element={<RunRoute />} />
           <Route path="/history" element={<HistoryPage />} />
+          <Route path="/risk/*" element={<RiskAssessment />} />
           <Route path="/aop" element={<AopPage />} />
           <Route path="*" element={<Overview />} />
         </Routes>
       </main>
-      <footer className="footer"><span>Zamp · Vendor Onboarding Verification</span><span>Secure verification workspace <Shield size={13} /></span></footer>
+      <footer className="footer"><span>Zamp · {isRisk ? "Vendor Risk Assessment" : "Vendor Onboarding Verification"}</span><span>Secure verification workspace <Shield size={13} /></span></footer>
     </div>
   </div>;
 }

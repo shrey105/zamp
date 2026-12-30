@@ -1,0 +1,190 @@
+"""Standalone reviewer-only risk assessments. No changes to onboarding records or AOP."""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import uuid
+from datetime import date, datetime, timezone
+
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+from starlette.datastructures import UploadFile
+from typing import Literal
+
+from .config import Settings
+from .db import connect, transaction
+from .risk_ai import extract_document
+from .risk_policy import DOCUMENTS, expected_years
+from .risk_judgment import assess_risk
+from .gemini import _diagnostic
+from .security import UnsafeUpload, inspect_and_sanitize, read_upload_bytes, safe_original_filename
+
+logger = logging.getLogger(__name__)
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def risk_db(config):
+    return config.database_path.with_name(config.database_path.stem + "-risk.sqlite3")
+
+
+def initialize_risk(config):
+    with connect(risk_db(config)) as con:
+        con.executescript("""CREATE TABLE IF NOT EXISTS risk_assessments (
+          id TEXT PRIMARY KEY, vendor_name TEXT NOT NULL, status TEXT NOT NULL,
+          documents_json TEXT NOT NULL, report_json TEXT, review_json TEXT,
+          as_of TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+          error TEXT
+        );""")
+        con.execute("UPDATE risk_assessments SET status='failed', error='Assessment interrupted by restart', updated_at=? WHERE status='processing'", (now(),))
+
+
+def record(config, assessment_id):
+    with connect(risk_db(config)) as con:
+        row = con.execute("SELECT * FROM risk_assessments WHERE id=?", (assessment_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Risk assessment not found")
+    output = dict(row)
+    for key in ("documents", "report", "review"):
+        raw = output.pop(key + "_json")
+        output[key] = json.loads(raw) if raw else None
+    return output
+
+
+def path_for(config, assessment_id, slot):
+    return config.upload_dir / "risk_assessments" / assessment_id / f"{slot}.pdf"
+
+
+async def run_assessment(config: Settings, assessment_id: str):
+    case = record(config, assessment_id)
+    docs = case["documents"]
+    as_of = date.fromisoformat(case["as_of"])
+    facts = {}
+    # Bounded concurrent work: six docs, no separate worker system.
+    limiter = asyncio.Semaphore(3)
+
+    async def process(slot, doc):
+        async with limiter:
+            try:
+                accepted, info = await extract_document(config, slot, case["vendor_name"], doc["filename"],
+                                                        path_for(config, assessment_id, slot).read_bytes(), expected_years(as_of))
+                return slot, accepted, info
+            except Exception as exc:
+                # Provider/parse failures are data availability problems, not adverse risk evidence.
+                logger.warning("Risk document extraction failed: assessment=%s slot=%s", assessment_id, slot)
+                return slot, {}, {"status": "technical_failure", **_diagnostic(exc)}
+
+    try:
+        for completed in asyncio.as_completed([process(slot, doc) for slot, doc in docs.items()]):
+            slot, accepted, info = await completed
+            facts[slot] = accepted
+            docs[slot].update(info)
+            with transaction(risk_db(config)) as con:
+                con.execute("UPDATE risk_assessments SET documents_json=?, updated_at=? WHERE id=?",
+                            (json.dumps(docs), now(), assessment_id))
+        report = await assess_risk(config, facts, docs, as_of)
+        with transaction(risk_db(config)) as con:
+            con.execute("UPDATE risk_assessments SET status='completed',report_json=?,updated_at=? WHERE id=?",
+                        (json.dumps(report, allow_nan=False), now(), assessment_id))
+    except Exception:
+        logger.exception("Risk assessment failed: %s", assessment_id)
+        with transaction(risk_db(config)) as con:
+            con.execute("UPDATE risk_assessments SET status='failed',error='Could not complete assessment',updated_at=? WHERE id=?",
+                        (now(), assessment_id))
+
+
+class Review(BaseModel):
+    reviewer_name: str = Field(min_length=1, max_length=100)
+    decision: Literal["accept_risk", "request_information", "decline"]
+    comments: str = Field(min_length=1, max_length=3000)
+
+
+def risk_router(config: Settings):
+    router = APIRouter(prefix="/api/risk-assessments", tags=["standalone-risk"])
+
+    @router.get("")
+    def list_cases():
+        with connect(risk_db(config)) as con:
+            ids = [r["id"] for r in con.execute("SELECT id FROM risk_assessments ORDER BY created_at DESC")]
+        return [record(config, id) for id in ids]
+
+    @router.post("", status_code=202)
+    async def create_case(request: Request, background: BackgroundTasks):
+        if config.mock_mode or not config.gemini_review_enabled or not config.gemini_api_key:
+            raise HTTPException(503, "Live risk assessment requires MOCK_MODE=false, ENABLE_GEMINI_REVIEW=true and GEMINI_API_KEY in backend/.env.")
+        form = await request.form(max_files=6, max_fields=1)
+        try:
+            vendor = form.get("vendor_name")
+            if not isinstance(vendor, str) or not 1 <= len(vendor.strip()) <= 200:
+                raise HTTPException(422, "Enter the vendor's full legal name.")
+            if set(form.keys()) - {"vendor_name", *DOCUMENTS}:
+                raise HTTPException(422, "Unknown document slot.")
+            uploads = {}
+            for slot in DOCUMENTS:
+                items = form.getlist(slot)
+                if not items:
+                    continue
+                if len(items) != 1 or not isinstance(items[0], UploadFile):
+                    raise HTTPException(422, f"Supply one PDF for {slot}.")
+                upload = items[0]
+                filename = safe_original_filename(upload.filename or "upload")
+                try:
+                    safe = inspect_and_sanitize(filename, read_upload_bytes(upload, config.max_upload_bytes),
+                                                max_bytes=config.max_upload_bytes, max_pdf_pages=config.max_pdf_pages,
+                                                max_image_pixels=config.max_image_pixels)
+                except UnsafeUpload as exc:
+                    raise type(exc)(f"{filename}: {exc}") from exc
+                if safe.media_type != "application/pdf":
+                    raise HTTPException(422, "Risk assessment accepts PDF documents only.")
+                uploads[slot] = (filename, safe.content)
+            if not uploads:
+                raise HTTPException(422, "Upload at least one document.")
+            assessment_id = str(uuid.uuid4())
+            docs = {}
+            for slot, (filename, content) in uploads.items():
+                path = path_for(config, assessment_id, slot)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content)
+                docs[slot] = {"filename": filename, "status": "processing"}
+            stamp = now()
+            with transaction(risk_db(config)) as con:
+                con.execute("""INSERT INTO risk_assessments(id,vendor_name,status,documents_json,as_of,created_at,updated_at)
+                               VALUES (?,?,'processing',?,?,?,?)""",
+                            (assessment_id, vendor.strip(), json.dumps(docs), date.today().isoformat(), stamp, stamp))
+            background.add_task(run_assessment, config, assessment_id)
+            return record(config, assessment_id)
+        finally:
+            await form.close()
+
+    @router.get("/{assessment_id}")
+    def detail(assessment_id: str):
+        return record(config, assessment_id)
+
+    @router.get("/{assessment_id}/documents/{slot}")
+    def document(assessment_id: str, slot: str):
+        case = record(config, assessment_id)
+        if slot not in case["documents"] or slot not in DOCUMENTS:
+            raise HTTPException(404, "Risk document not found")
+        return FileResponse(path_for(config, assessment_id, slot), media_type="application/pdf",
+                            filename=case["documents"][slot]["filename"])
+
+    @router.post("/{assessment_id}/review")
+    def review(assessment_id: str, payload: Review):
+        case = record(config, assessment_id)
+        if case["status"] != "completed":
+            raise HTTPException(409, "Assessment is not complete.")
+        if (case.get("report") or {}).get("decision", {}).get("recommendation") != "human_review_required":
+            raise HTTPException(409, "This assessment has an autonomous AI decision and does not require reviewer approval.")
+        if not payload.reviewer_name.strip() or not payload.comments.strip():
+            raise HTTPException(422, "Reviewer name and comments are required.")
+        review_data = {**payload.model_dump(), "reviewed_at": now()}
+        with transaction(risk_db(config)) as con:
+            con.execute("UPDATE risk_assessments SET review_json=?,updated_at=? WHERE id=?",
+                        (json.dumps(review_data), now(), assessment_id))
+        return record(config, assessment_id)
+
+    return router

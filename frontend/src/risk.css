@@ -1,0 +1,55 @@
+.risk-section{margin:0 0 16px}
+.risk-body{padding:18px 20px;color:#405047;font-size:12px;line-height:1.6}
+.risk-body .field{font-size:12px}
+.risk-body .field input,.risk-body .field textarea,.risk-body .field select{font-size:12px}
+.risk-weight-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:16px}
+.risk-weight{display:flex;flex-direction:column;align-items:flex-start;gap:7px;padding:18px;font-size:12px;color:#607067}
+.risk-weight strong{font-size:27px;font-weight:650;color:#254c36;line-height:1.2}
+.risk-weight small,.risk-muted{font-size:11px;color:#78867d;line-height:1.6}
+.risk-weight strong small{font-size:12px}
+.risk-empty{text-align:center;display:grid;justify-items:center;padding:38px 0;gap:10px;color:#738279}
+.risk-empty h3{font-size:16px;color:#344d3e;margin:0}
+.risk-empty p{margin:0 0 8px}
+.risk-busy{display:flex;gap:10px;align-items:center;padding:15px;color:#607067}
+.risk-back{margin-bottom:18px}
+.risk-upload-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:14px}
+.risk-upload{display:flex;gap:6px;flex-direction:column;padding:14px;border:1px dashed #cddbd0;border-radius:8px;background:#fbfcfb;min-width:0}
+.risk-upload strong{color:#344d3e}
+.risk-upload span{font-size:11px;color:#78867d;min-height:32px}
+.risk-upload svg{color:#377c55}
+.risk-upload input{font-size:11px;width:100%;max-width:100%;margin-top:4px}
+.risk-actions{display:flex;justify-content:flex-end;gap:10px}
+.risk-documents{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.risk-doc{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;border:1px solid #e8ede9;padding:12px;border-radius:6px;min-width:0}
+.risk-doc div{min-width:0;overflow-wrap:anywhere;display:flex;flex-direction:column;gap:4px}
+.risk-doc small{font-size:10px;color:#7b897f}
+.risk-summary{display:grid;grid-template-columns:1fr 1.3fr;gap:24px;align-items:center;padding:24px;margin-bottom:16px}
+.risk-big{font-size:42px;font-weight:700;letter-spacing:-1px;line-height:1.2;margin:4px 0 9px}
+.risk-big span{font-size:15px;color:#87948b;font-weight:500}
+.risk-good{color:#26764b!important}.risk-warn{color:#a47830!important}.risk-bad{color:#b55750!important}.risk-neutral{color:#68786d!important}
+.risk-progress{height:8px;background:#e8ede9;border-radius:8px;margin:8px 0;overflow:hidden}
+.risk-progress div{height:100%;background:#34865c;border-radius:8px}
+.risk-findings,.risk-missing{margin:0;padding-left:18px}
+.risk-findings{list-style:none;padding:0}
+.risk-findings li{display:flex;gap:9px;align-items:center;padding:8px 0;border-bottom:1px solid #edf0ed}
+.risk-findings li span:last-child{margin-left:auto}
+.risk-check{border-bottom:1px solid #edf0ed;padding:10px 0}
+.risk-check:last-child{border:0}
+.risk-check summary{display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer}
+.risk-check summary strong,.risk-check summary small{display:block}
+.risk-check summary small{color:#829086;font-size:10px}
+.risk-check-body{padding:8px 0}
+.risk-evidence{font-size:11px;display:grid;gap:6px;white-space:normal;max-width:480px}
+.risk-evidence>div{border-left:2px solid #98bda6;padding:5px 10px;background:#f6f9f6;overflow-wrap:anywhere}
+.risk-evidence blockquote{margin:5px 0;color:#45554b;white-space:pre-wrap}
+.risk-review-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.risk-body table td{font-size:11px}
+.risk-body table summary{cursor:pointer;color:#21734d}
+@media(max-width:800px){.risk-weight-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.risk-summary,.risk-upload-grid,.risk-documents,.risk-review-grid{grid-template-columns:1fr}}
+.risk-decision{padding:24px;margin:0 0 16px;color:#405047;font-size:12px;line-height:1.65}
+.risk-decision-heading{display:flex;justify-content:space-between;gap:12px;align-items:center}
+.risk-decision h2{font-size:24px;font-weight:650;color:#27342d;margin:3px 0 10px;text-transform:capitalize}
+.risk-decision-source{display:block;color:#78867d;font-size:10px;margin-top:4px}
+.risk-mitigations{margin:12px 0 0}
+.risk-metric-summary{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:12px 0}
+@media(max-width:800px){.risk-decision-heading,.risk-metric-summary{display:grid;grid-template-columns:1fr}}

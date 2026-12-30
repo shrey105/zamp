@@ -17,6 +17,7 @@ from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from .config import Settings
 from .reviewer_auth import install_auth
+from .risk_assessment import initialize_risk, risk_router
 from .case_service import case_details, case_index
 from .lifecycle import (LifecycleError, create_draft, save_draft, open_revision, reserve_verification,
                         verify_persisted, reserve_live_submission, reserve_scoped_revision, scoped_receipt)
@@ -93,6 +94,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         config.database_path.parent.mkdir(parents=True, exist_ok=True)
         config.upload_dir.mkdir(parents=True, exist_ok=True)
         initialize_database(config.database_path)
+        initialize_risk(config)
         # Single-process MVP: interrupted in-memory jobs are explicitly marked failed.
         with transaction(config.database_path) as connection:
             connection.execute("UPDATE submissions SET status='processing_failed',updated_at=? WHERE status='processing'", (event_now(),))
@@ -113,6 +115,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     application.state.settings = config
     install_auth(application, config)
+    application.include_router(risk_router(config))
 
     @application.exception_handler(LifecycleError)
     async def lifecycle_error(_request: Request, exc: LifecycleError):
