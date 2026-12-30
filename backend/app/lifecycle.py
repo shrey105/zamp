@@ -283,7 +283,10 @@ def scoped_receipt(config, token):
             raise LifecycleError(404,"No receipt is available for this link")
         from .vendor_portal import public_stages
         events = [dict(event) for event in connection.execute("SELECT * FROM run_events WHERE submission_id=? ORDER BY id", (row["id"],))]
+        documents = connection.execute(
+            "SELECT id,slot,stage2_json FROM documents WHERE submission_id=?", (row["id"],))
         return {"child_submission_id":row["id"],"status":row["status"],"updated_at":row["updated_at"],
+                "processing_status": processing_details(row["status"], documents.fetchall())["processing_status"],
                 "run_events":public_stages(events)}
 
 

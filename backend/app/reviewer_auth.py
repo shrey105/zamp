@@ -24,7 +24,8 @@ def install_auth(application, config):
     attempts = []  # local single-process rate limit; no secrets recorded
 
     def configured():
-        return len(config.reviewer_password) >= 12
+        minimum = 3 if config.reviewer_demo_mode else 12
+        return len(config.reviewer_password) >= minimum
 
     def authenticated(request):
         token = request.cookies.get(COOKIE)

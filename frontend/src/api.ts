@@ -75,11 +75,16 @@ export interface AuditEntry {
 
 export interface BulkSuggestion {
   index: number;
+  input_index: number;
+  start_page?: number;
+  end_page?: number;
+  page_count?: number;
+  pdf_base64?: string;
   filename: string;
   suggested_slot: string;
   assigned: boolean;
-  source: string;
-  reason: string;
+  source?: string;
+  reason?: string;
 }
 export interface BulkResult {
   suggestions: BulkSuggestion[];
@@ -803,7 +808,7 @@ export const api = {
   async verifyDraft(id:string): Promise<Submission> {
     return normalizeSubmission(await request<unknown>(`/submissions/${encodeURIComponent(id)}/verify`,{method:"POST"}));
   },
-  resubmitReceipt: (token:string) => request<{child_submission_id:string;status:string;updated_at:string;run_events?:RunEvent[]}>(`/resubmit/${encodeURIComponent(token)}/receipt`),
+  resubmitReceipt: (token:string) => request<{child_submission_id:string;status:string;processing_status:string;updated_at:string;run_events?:RunEvent[]}>(`/resubmit/${encodeURIComponent(token)}/receipt`),
 
   async documentTypes(): Promise<DocumentType[]> {
     const value = await request<unknown>("/doc-types");

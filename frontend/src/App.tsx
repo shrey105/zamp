@@ -116,16 +116,26 @@ function VendorBadge({row}:{row:Submission}) {
   const state=vendorState(row.status,row.processing_status);
   return <span className={`badge badge-${state.tone}`}><span className="badge-dot"/>{state.label}</span>;
 }
+type DraftGuard = {current: (() => Promise<boolean>) | null};
+
 function VendorWorkspace() {
+  const draftGuard = useRef<DraftGuard["current"]>(null);
+  const navigate = useNavigate();
+  const leaveDraft = async (event: React.MouseEvent<HTMLAnchorElement>) => {
+    if (!draftGuard.current || event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    const destination = event.currentTarget.pathname;
+    if (await draftGuard.current()) navigate(destination);
+  };
   const [ready,setReady]=useState(false),[error,setError]=useState("");
   const pending=useRef<ReturnType<typeof vendorApi.session>|null>(null);
   useEffect(()=>{let active=true;pending.current??=vendorApi.session();void pending.current.then(()=>{if(active)setReady(true);}).catch(e=>{if(active)setError(e.message);});return()=>{active=false;}},[]);
   return <div className="vendor-shell">
-     <header className="vendor-nav"><div className="vendor-nav-inner"><Link className="brand" to="/vendor"><span className="brand-symbol"><Shield size={21}/></span><span><strong>Zamp</strong><small>VENDOR PORTAL</small></span></Link><nav><NavLink end to="/vendor">My submissions</NavLink><Link to="/reviewer" className="reviewer-entry"><LockKeyhole size={15}/>Reviewer sign in</Link></nav></div></header>
+     <header className="vendor-nav"><div className="vendor-nav-inner"><Link className="brand" onClick={leaveDraft} to="/vendor"><span className="brand-symbol"><Shield size={21}/></span><span><strong>Zamp</strong><small>VENDOR PORTAL</small></span></Link><nav><NavLink end onClick={leaveDraft} to="/vendor">My submissions</NavLink><Link to="/reviewer" onClick={leaveDraft} className="reviewer-entry"><LockKeyhole size={15}/>Reviewer sign in</Link></nav></div></header>
      <main className="vendor-content">{error?<ErrorNotice message={error} retry={()=>window.location.reload()}/>:!ready?<Loading label="Opening your portal…"/>:<Routes>
        <Route path="/vendor" element={<VendorHistory/>}/>
        <Route path="/vendor/submit" element={<NewDraft vendor/>}/>
-       <Route path="/vendor/submit/:id" element={<DraftRoute vendor/>}/>
+       <Route path="/vendor/submit/:id" element={<DraftRoute vendor guard={draftGuard}/>}/>
        <Route path="/vendor/submissions/:id" element={<VendorRunRoute/>}/>
        <Route path="*" element={<Navigate to="/vendor" replace/>}/>
      </Routes>}</main>
@@ -149,8 +159,8 @@ function VendorHistory() {
   </>;
 }
 const stages = [
-  {keys:["accepted"], label:"Documents received",description:"Save your uploaded documents."},
-  {keys:["reuse","extraction","extraction_retry"],label:"Reading documents",description:"Read your company and banking information."},
+  {keys:["accepted"], label:"Documents received",description:"Store your files with your application."},
+  {keys:["reuse","extraction","extraction_retry"],label:"Reading documents",description:"Read company and bank details from your files."},
   {keys:["rule_matrix"],label:"Checking information",description:"Compare details across the submitted documents."},
   {keys:["exception_resolution"],label:"Preparing result",description:"Identify any corrections or review needed."},
   {keys:["vendor_communication"],label:"Preparing next steps",description:"Record the outcome and any document requests."},
@@ -163,8 +173,9 @@ function VendorStages({events,status}:{events:RunEvent[];status?:string}) {
     // Multiple documents share one stage: completion is only known when a later stage starts.
     const active=found.some(e=>e.status==="running")||(i===1&&!!last&&!later&&status==="processing");
     const failed=!active&&found.some(e=>e.status==="failed");
+    const skipped=!last && (status==="duplicate_candidate" || status==="processing_failed");
     const state=active?"active":failed?"failed":last?"done":"waiting";
-    return <li key={stage.label} className={`vendor-stage ${state}`}><span className="vendor-stage-icon">{state==="done"?<Check size={18}/>:state==="active"?<LoaderCircle className="spin" size={18}/>:state==="failed"?<ShieldAlert size={18}/>:<span>{i+1}</span>}</span><div><b>{stage.label}</b><small>{stage.description}</small></div><span className="vendor-stage-status">{active?"In progress":failed?"Issue encountered":last?"Completed":"Not started"}</span></li>;
+    return <li key={stage.label} className={`vendor-stage ${state}`}><span className="vendor-stage-icon">{state==="done"?<Check size={18}/>:state==="active"?<LoaderCircle className="spin" size={18}/>:state==="failed"?<ShieldAlert size={18}/>:<span>{i+1}</span>}</span><div><b>{stage.label}</b><small>{stage.description}</small></div><span className="vendor-stage-status">{active?"In progress":failed?"Issue encountered":last?"Completed":skipped?"Not run":"Not started"}</span></li>;
   })}</ol></section>;
 }
 function VendorRunRoute(){const {id}=useParams();return <VendorRun key={id}/>;}
@@ -176,7 +187,7 @@ function VendorRun() {
   if(!row)return error?<ErrorNotice message={error}/>:<Loading/>;
   const state=vendorState(row.status,row.processing_status), correction=row.correction;
   const technical=row.processing_status==="technical_failure"||row.processing_status==="interrupted";
-  return <><Link className="back-button" to="/vendor"><ArrowLeft size={16}/>My submissions</Link><div className="vendor-welcome"><div><h1>{getName(row)==="Unnamed vendor"?"Your application":getName(row)}</h1><p>Reference {id.slice(0,8)} · Updated {dateLabel(row.updated_at)}</p></div><VendorBadge row={row}/></div>
+  return <><Link className="back-button" to="/vendor"><ArrowLeft size={16}/>My submissions</Link><div className="vendor-welcome"><div><h1>{getName(row)==="Unnamed vendor"?"Your application":getName(row)}</h1><p>Reference {id.slice(0,8)} · Updated {dateLabel(row.updated_at)}</p></div></div>
   {error&&<ErrorNotice message={error}/>}
   <section className={`vendor-outcome ${state.tone}`}><span className="vendor-outcome-icon">{state.tone==="good"?<BadgeCheck size={31}/>:row.status==="processing"?<LoaderCircle className="spin" size={28}/>:<CircleHelp size={28}/>}</span><div><h2>{state.label}</h2><p>{row.status==="draft"&&row.parent_submission_id?"The onboarding team is preparing an update for this application.":state.description}</p>
     {row.is_latest===false&&row.latest_submission_id&&<Link className="button button-primary" to={`/vendor/submissions/${row.latest_submission_id}`}>View latest run <ArrowRight size={15}/></Link>}
@@ -323,9 +334,18 @@ function StatCard({ label, value, icon, detail, tone = "violet" }: { label: stri
 }
 
 function SubmissionTable({ rows }: { rows: Submission[] }) {
-  return <div className="table-wrap"><table><thead><tr><th>VENDOR</th><th>SUBMISSION ID</th><th>STATUS</th><th>LAST UPDATED</th><th><span className="sr-only">Open</span></th></tr></thead><tbody>{rows.map((row, index) => {
+  return <div className="table-wrap submission-list"><table><thead><tr><th>VENDOR</th><th>SUBMISSION ID</th><th>STATUS</th><th>LAST UPDATED</th><th><span className="sr-only">Open</span></th></tr></thead><tbody>{rows.map((row, index) => {
     const id = getId(row) || String(index);
-    return <tr key={id}><td><span className="vendor-cell"><span className="vendor-avatar"><Building2 size={16} /></span><span><b>{getName(row)}</b><small>{String(row.vendor_email ?? row.email ?? "Vendor submission")}</small></span></span></td><td className="mono">{id}</td><td><Badge value={row.status} />{row.is_latest===false && <small className="muted-copy"> Earlier revision</small>}</td><td>{dateLabel(String(row.updated_at ?? row.created_at ?? ""))}</td><td><Link className="row-open" to={`/${row.status==="draft" ? "submit" : "submissions"}/${encodeURIComponent(id)}`} aria-label={`Open ${getName(row)}`}><ArrowRight size={16} /></Link></td></tr>;
+    const href = `/${row.status==="draft" ? "submit" : "submissions"}/${encodeURIComponent(id)}`;
+    return <tr key={id}>
+      <td><Link className="vendor-cell" to={href}><span className="vendor-avatar"><Building2 size={16} /></span>
+        <span><b>{getName(row)}</b><small>{String(row.vendor_email ?? row.email ?? "Vendor submission")}</small></span>
+      </Link></td>
+      <td className="mono">{id}</td>
+      <td><Badge value={row.status} />{row.is_latest===false && <small className="muted-copy"> Earlier revision</small>}</td>
+      <td>{dateLabel(String(row.updated_at ?? row.created_at ?? ""))}</td>
+      <td><Link className="row-open" to={href} aria-label={`Open ${getName(row)}`}><ArrowRight size={16} /></Link></td>
+    </tr>;
   })}</tbody></table></div>;
 }
 
@@ -387,10 +407,29 @@ function NewDraft({vendor=false}:{vendor?:boolean}) {
   return error?<ErrorNotice message={error}/>:<Loading label="Creating saved draft…"/>;
 }
 
-function DraftRoute({vendor=false}:{vendor?:boolean}) { const { id }=useParams(); return <SubmissionForm key={id} vendor={vendor}/>; }
+function DraftRoute({vendor=false,guard}:{vendor?:boolean;guard?:DraftGuard}) { const { id }=useParams(); return <SubmissionForm key={id} vendor={vendor} guard={guard}/>; }
 function RunRoute() { const { id }=useParams(); return <RunView key={id}/>; }
 
-function SubmissionForm({vendor=false}:{vendor?:boolean}) {
+type BulkDocument = Omit<BulkSuggestion, "pdf_base64"> & { file: File };
+
+function prepareDocument({pdf_base64, ...item}: BulkSuggestion, originals: File[]): BulkDocument {
+  const file = pdf_base64
+    ? new File([Uint8Array.from(atob(pdf_base64), c => c.charCodeAt(0))], item.filename, {type:"application/pdf"})
+    : originals[item.input_index];
+  return {...item, file};
+}
+
+function PdfPreview({file}: {file: File}) {
+  const [url, setUrl] = useState("");
+  useEffect(() => {
+    const src = URL.createObjectURL(file);
+    setUrl(src);
+    return () => URL.revokeObjectURL(src);
+  }, [file]);
+  return <a className="text-button" href={url} target="_blank" rel="noopener noreferrer">Preview PDF</a>;
+}
+
+function SubmissionForm({vendor=false,guard}:{vendor?:boolean;guard?:DraftGuard}) {
   const client=vendor?vendorApi:api; const prefix=vendor?"/vendor":"";
   const { id } = useParams();
   const navigate = useNavigate();
@@ -418,13 +457,13 @@ function SubmissionForm({vendor=false}:{vendor?:boolean}) {
   const [dirty,setDirty]=useState(false);
   const [saving,setSaving]=useState(false);
   const [savedAt,setSavedAt]=useState("");
-  const savingRef=useRef(false);
+  const savingRef=useRef<Promise<boolean> | null>(null);
   const [loading, setLoading] = useState(Boolean(resubmitId));
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState(() => typeof location.state?.verificationError === "string" ? location.state.verificationError : "");
   const [typeWarning, setTypeWarning] = useState(false);
   const [bulkFiles, setBulkFiles] = useState<File[]>([]);
-  const [bulkSuggestions, setBulkSuggestions] = useState<BulkSuggestion[]>([]);
+  const [bulkSuggestions, setBulkSuggestions] = useState<BulkDocument[]>([]);
   const [bulkMapping, setBulkMapping] = useState<Record<number, string>>({});
   const [classifying, setClassifying] = useState(false);
   const [bulkError, setBulkError] = useState("");
@@ -438,21 +477,32 @@ function SubmissionForm({vendor=false}:{vendor?:boolean}) {
       const form = new FormData();
       selected.forEach(file => form.append("files", file));
       const result = await client.classifyBulk(form, declaredMsme);
-      setBulkSuggestions(result.suggestions);
+      setBulkSuggestions(result.suggestions.map(item => prepareDocument(item, selected)));
       setBulkMapping(Object.fromEntries(result.suggestions.map(item => [item.index, item.assigned ? item.suggested_slot : ""])));
     } catch (err) { setBulkError((err as Error).message); }
     finally { setClassifying(false); }
   };
+  const keepTogether = (item: BulkDocument) => {
+    const file = bulkFiles[item.input_index];
+    setBulkSuggestions(items => items.flatMap(row => {
+      if (row.input_index !== item.input_index) return [row];
+      if (row.index !== item.index) return [];
+      return [{...item, file, filename:file.name, start_page:1, end_page:item.page_count,
+        assigned:false, reason:"Original PDF kept together. Choose the document type."}];
+    }));
+    setBulkMapping(old => ({...old, [item.index]:""}));
+    setBulkError("");
+  };
   const applyBulk = () => {
     const mapped = { ...files };
-    for (let i = 0; i < bulkFiles.length; i++) {
-      const slot = bulkMapping[i];
+    for (const item of bulkSuggestions) {
+      const slot = bulkMapping[item.index];
       if (slot === "skip") continue;
-      if (!slot) { setBulkError("Choose a slot or exclude every file before confirming."); return; }
+      if (!slot) { setBulkError("Choose a document type for each file or exclude it."); return; }
       if (slot !== "gst_cert" && mapped[slot]?.length) {
         setBulkError(`Multiple files map to ${humanize(slot)}. Remove or exclude the conflicting file.`); return;
       }
-      mapped[slot] = [...(mapped[slot] ?? []), bulkFiles[i]];
+      mapped[slot] = [...(mapped[slot] ?? []), item.file];
     }
     setFiles(mapped); setDirty(true); setBulkFiles([]); setBulkSuggestions([]); setBulkMapping({}); setBulkError("");
   };
@@ -500,9 +550,9 @@ function SubmissionForm({vendor=false}:{vendor?:boolean}) {
     for(const [slot,selected] of Object.entries(files)) for(const file of selected) data.append(slot,file);
     return data;
   };
-  const save = async () => {
-    if(!resubmitId || savingRef.current) return false;
-    savingRef.current=true; setSaving(true);setError("");
+  const persistDraft = async () => {
+    if(!resubmitId) return false;
+    setSaving(true);setError("");
     try {
       await client.saveDraft(resubmitId,packDraft());
       const updated=await client.submission(resubmitId);
@@ -510,8 +560,22 @@ function SubmissionForm({vendor=false}:{vendor?:boolean}) {
       setSavedAt(String(updated.updated_at??new Date().toISOString()));
       return true;
     } catch(err) {setError((err as Error).message);return false;}
-    finally {savingRef.current=false;setSaving(false);}
+    finally {savingRef.current=null;setSaving(false);}
   };
+  const save = () => savingRef.current ??= persistDraft();
+  const canLeave = async () => {
+    if (submitting) return false;
+    if (bulkFiles.length) {
+      setError("Confirm the document types or clear the batch before leaving.");
+      return false;
+    }
+    return !dirty || await save();
+  };
+  useEffect(() => {
+    if (!guard) return;
+    guard.current = canLeave;
+    return () => { guard.current = null; };
+  });
   useEffect(()=>{
     if(!dirty || loading || saving || submitting || classifying || bulkFiles.length) return;
     const timer=window.setTimeout(()=>void save(),850);
@@ -519,9 +583,9 @@ function SubmissionForm({vendor=false}:{vendor?:boolean}) {
     // Only input changes schedule a save; failures remain visible until edited or manually retried.
   },[dirty,files,removeIds,vendorName,email,stateDeclared,declaredMsme,useVendorForm,loading,classifying,bulkFiles.length]);
   useEffect(()=>{
-    const warn=(e:BeforeUnloadEvent)=>{if(dirty || saving){e.preventDefault();e.returnValue="";}};
+    const warn=(e:BeforeUnloadEvent)=>{if(dirty || saving || bulkFiles.length){e.preventDefault();e.returnValue="";}};
     window.addEventListener("beforeunload",warn);return ()=>window.removeEventListener("beforeunload",warn);
-  },[dirty,saving]);
+  },[dirty,saving,bulkFiles.length]);
   const submit=async(event:FormEvent)=>{
     event.preventDefault();setError("");
     if(!resubmitId || savingRef.current) return;
@@ -538,11 +602,11 @@ function SubmissionForm({vendor=false}:{vendor?:boolean}) {
   };
   if (loading) return <Loading label="Loading submission details…" />;
   return <>
-    <div className="back-row"><button className="back-button" onClick={() => vendor ? navigate("/vendor") : navigate(-1)}><ArrowLeft size={16} />Back</button></div>
+    <div className="back-row"><button className="back-button" onClick={async () => { if (!vendor) navigate(-1); else if (await canLeave()) navigate("/vendor"); }}><ArrowLeft size={16} />Back</button></div>
     <PageHeading eyebrow={vendor?"":parentId ? "VENDOR CASE · REVISION" : "NEW VENDOR · DRAFT"} title={vendor?"Upload your documents":parentId ? "Update saved vendor documents" : "Start a verification run"} description={vendor?"Upload clear copies of your documents. Your draft saves automatically.":"Your draft and uploaded files are saved to the backend. You can return later from Submissions."} action={!vendor&&<Link className="button button-secondary" to="/history">Submission history</Link>} />
     {error && <ErrorNotice message={error} />}
     {typeWarning && <div className="notice notice-warn"><CircleHelp size={17} />{typesError}</div>}
-    <div role="status" className={dirty?"notice notice-warn":"notice notice-success"}>{saving?"Saving draft…":dirty?"Unsaved changes":savedAt?`Draft saved · ${dateLabel(savedAt)}`:"Draft created"} {parentId&&<Link className="quiet-link" to={`${prefix}/submissions/${parentId}`}>Previous verification</Link>}</div>
+    <div role="status" className={dirty||bulkFiles.length?"notice notice-warn":"notice notice-success"}>{saving?"Saving draft…":bulkFiles.length?"Batch not saved yet. Confirm document types below.":dirty?"Unsaved changes":savedAt?`Draft saved · ${dateLabel(savedAt)}`:"Draft created"} {parentId&&<Link className="quiet-link" to={`${prefix}/submissions/${parentId}`}>Previous verification</Link>}</div>
     <form className={vendor?"form-layout vendor-upload-form":"form-layout"} onSubmit={(e) => void submit(e)}>
       <fieldset className="form-main draft-fieldset" disabled={saving||submitting}>
         <section className="panel form-panel"><div className="form-section-heading"><span className="section-icon"><Building2 size={17} /></span><div><h2>Vendor details</h2><p>Use the completed vendor form as the source of declared information.</p></div></div>
@@ -558,11 +622,35 @@ function SubmissionForm({vendor=false}:{vendor?:boolean}) {
         </section>
         <section className="panel form-panel"><div className="form-section-heading"><span className="section-icon"><Upload size={17} /></span><div><h2>Documents</h2><p>PDF, JPG or PNG · You can upload multiple files where specified.</p></div><span className="form-count">{completeCount}/{requiredCount} required</span></div>
           {!parentId && <div className="bulk-ingestion">
-            <div className="bulk-heading"><div><h3>Smart bulk upload</h3><p>Upload several documents at once. Review proposed slots before they are used.</p></div><label className="button button-secondary"><Upload size={15} />Choose files<input type="file" multiple accept=".pdf,.jpg,.jpeg,.png" className="bulk-file-input" disabled={classifying} onChange={e => { void classify(Array.from(e.target.files ?? [])); e.currentTarget.value = ""; }} /></label></div>
-            {classifying && <Loading label="Classifying uploaded documents…" />}
+            <div className="bulk-heading"><div><h3>Smart bulk upload</h3><p>Choose separate files or one combined PDF. Review the detected documents before saving.</p></div><label className="button button-secondary"><Upload size={15} />Choose files<input type="file" multiple accept=".pdf,.jpg,.jpeg,.png" className="bulk-file-input" disabled={classifying} onChange={e => { void classify(Array.from(e.target.files ?? [])); e.currentTarget.value = ""; }} /></label></div>
+            {classifying && <Loading label="Checking document types and PDF page ranges…" />}
             {bulkError && <div className="inline-error">{bulkError}</div>}
-            {bulkSuggestions.length > 0 && <div className="bulk-mappings">{bulkSuggestions.map(item => <div key={item.index} className="bulk-mapping"><div><b>{item.filename}</b><small>{vendor?(item.assigned?"Suggested document type":"Choose a document type"):`${humanize(item.source)} · ${item.reason}`}</small></div><select aria-label={`Document slot for ${item.filename}`} value={bulkMapping[item.index] ?? ""} onChange={e => setBulkMapping(old => ({ ...old, [item.index]: e.target.value }))}><option value="">Choose document type</option>{types.map(type => <option key={type.id} value={type.id}>{type.name}</option>)}<option value="skip">Exclude this file</option></select></div>)}
-              <p className="muted-copy">Check suggested types carefully; uncertain or duplicate assignments need your input. Multi-document PDFs should be split manually.</p><button type="button" className="button button-primary" onClick={applyBulk}>Confirm mapping</button></div>}
+            {bulkSuggestions.length > 0 && <div className="bulk-mappings">
+              <p role="status">{bulkSuggestions.length} document{bulkSuggestions.length===1?"":"s"} detected in {bulkFiles.length} file{bulkFiles.length===1?"":"s"}</p>
+              {bulkSuggestions.map(item => {
+                const original = bulkFiles[item.input_index];
+                const split = item.file !== original;
+                return <div key={item.index} className="bulk-mapping">
+                  <div><b>{original.name}</b>
+                    {item.page_count && <small>{item.start_page
+                      ? item.start_page===item.end_page ? `Page ${item.start_page} of ${item.page_count}` : `Pages ${item.start_page}–${item.end_page} of ${item.page_count}`
+                      : "Could not detect page ranges. Use this file only if it contains one document."}</small>}
+                    <small>{vendor?(item.assigned?"Suggested document type":"Choose a document type"):`${humanize(item.source)} · ${item.reason}`}</small>
+                    {item.page_count && <div className="bulk-preview">
+                      <PdfPreview file={item.file}/>
+                      {split && item.start_page===1 && <button type="button" className="text-button" onClick={()=>keepTogether(item)}>Keep PDF together</button>}
+                    </div>}
+                  </div>
+                  <select aria-label={`Document slot for ${item.filename}`} value={bulkMapping[item.index] ?? ""} onChange={e => setBulkMapping(old => ({ ...old, [item.index]: e.target.value }))}>
+                    <option value="">Choose document type</option>
+                    {types.map(type => <option key={type.id} value={type.id}>{type.name}</option>)}
+                    <option value="skip">Exclude this document</option>
+                  </select>
+                </div>;
+              })}
+              <p className="muted-copy">Check each type and page range. If the boundaries are wrong, clear the batch and upload separate files.</p>
+              <button type="button" className="button button-primary" onClick={applyBulk}>{vendor?"Confirm document types":"Confirm mapping"}</button>
+            </div>}
             {bulkFiles.length > 0 && !classifying && <button type="button" className="text-button" onClick={() => { setBulkFiles([]); setBulkSuggestions([]); setBulkMapping({}); setBulkError(""); }}>Clear batch</button>}
           </div>}
           <div className="upload-list">{types.map((type) => <UploadRow key={type.id} type={type} required={isRequired(type)} files={files[type.id] ?? []} existing={existing.filter((doc) => hasDocument([doc], type))} onFiles={(next)=>{setFiles(old=>({...old,[type.id]:next}));setDirty(true);}} onRemoveExisting={docId=>{setExisting(old=>old.filter(d=>d.id!==docId));setRemoveIds(old=>[...old,docId]);setDirty(true);}} />)}</div>
@@ -600,7 +688,7 @@ function ResubmitPortal() {
   const [info, setInfo] = useState<ResubmitInfo | null>(null);
   const [files, setFiles] = useState<Record<string, File[]>>({});
   const [result, setResult] = useState<ResubmitResult | null>(null);
-  const [receipt,setReceipt]=useState<{child_submission_id:string;status:string;updated_at:string;run_events?:RunEvent[]}|null>(null);
+  const [receipt,setReceipt]=useState<Awaited<ReturnType<typeof api.resubmitReceipt>> | null>(null);
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
@@ -653,15 +741,16 @@ function ResubmitPortal() {
       setSubmitting(false);
     }
   };
+  const outcome = vendorState(receipt?.status ?? result?.status ?? "processing", receipt?.processing_status);
   const acceptedBySlot = new Map((info?.accepted_docs ?? []).map((doc) => [doc.doc_slot, doc.original_filename]));
   const slotLabel = (slot: string) => defaultDocumentTypes.find((type) => type.id === slot)?.name ?? humanize(slot);
   return <div className="vendor-portal">
     <header className="vendor-portal-header"><div className="brand"><span className="brand-symbol"><Shield size={19} /></span><span><strong>Zamp</strong><small>SECURE VENDOR PORTAL</small></span></div><span className="portal-secure"><Shield size={14} /> Secure document upload</span></header>
     <main className="vendor-portal-main">
       {loading ? <section className="panel portal-card"><Loading label="Loading your secure request…" /></section> : (result || receipt) ? <section className="panel portal-card portal-complete">
-        <span className="portal-success-icon"><CheckCircle2 size={24} /></span><div className="eyebrow">DOCUMENTS RECEIVED</div><h1>Thank you, {info?.legal_name ?? "vendor"}</h1><p>Your updated files are saved. You can leave this page and reopen this link to check the result.</p>
-        <div className={`notice notice-${vendorState(receipt?.status??result?.status).tone==="good"?"success":"warn"}`}>Reference {(receipt?.child_submission_id??result?.child_submission_id)?.slice(0,8)} · {vendorState(receipt?.status??result?.status).label}</div>
-        <VendorStages events={receipt?.run_events??[]} status={receipt?.status??result?.status??"processing"}/><Link to="/vendor" className="button button-secondary">My submissions <ArrowRight size={15}/></Link><p>Keep this link to check the outcome of your update.</p>
+        <span className="portal-success-icon"><CheckCircle2 size={24} /></span><div className="eyebrow">DOCUMENTS RECEIVED</div><h1>Thank you, {info?.legal_name ?? "vendor"}</h1><p>Your updated files are saved. {receipt?.processing_status==="technical_failure" || receipt?.processing_status==="interrupted" ? "Open My submissions in the original browser to retry verification, or contact the onboarding team." : outcome.description}</p>
+        <div className={`notice notice-${outcome.tone==="good"?"success":outcome.tone==="bad"?"error":"warn"}`}>Reference {(receipt?.child_submission_id??result?.child_submission_id)?.slice(0,8)} · {outcome.label}</div>
+        <VendorStages events={receipt?.run_events??[]} status={receipt?.status??result?.status??"processing"}/><Link to="/vendor" className="button button-secondary">My submissions <ArrowRight size={15}/></Link><p>Keep this link to check your update. History is available in the browser where you applied.</p>
       </section> : !info ? <section className="panel portal-card"><span className="portal-error-icon"><ShieldAlert size={23} /></span><div className="eyebrow">{tokenProblem === "expired" ? "LINK EXPIRED" : tokenProblem === "used" ? "LINK ALREADY USED" : "REQUEST UNAVAILABLE"}</div><h1>{tokenProblem === "expired" ? "This resubmission link has expired" : tokenProblem === "used" ? "This resubmission link has already been used" : "This upload link is unavailable"}</h1><p>{tokenProblem === "expired" ? "The upload window has closed. Please contact your Zamp operations representative for a new link." : tokenProblem === "used" ? "This secure link has already submitted a resubmission. Contact your Zamp operations representative if you need to send another update." : "The link may be invalid or the submission is unavailable. Please contact your Zamp operations representative."}</p>{error && tokenProblem === null && <ErrorNotice message={error} />}</section> : <>
         <div className="eyebrow">SECURE RESUBMISSION · #{info.submission_id}</div><h1 className="portal-title">Update your documents</h1><p className="portal-intro">Hello {info.legal_name}. Upload only the documents requested below. Your existing submission details and other documents will be retained.</p>
         {info.expires_at && <div className="portal-expiry"><Clock3 size={15} />Link expires {dateLabel(info.expires_at)}</div>}
@@ -1169,8 +1258,8 @@ function ProposalWorkspace({ onMerged }: { onMerged: () => void }) {
           <div className="proposal-meta"><span>Reviewer: <b>{proposal.reviewer_name || "—"}</b></span>{proposal.source_submission_id && <Link className="quiet-link" to={`/submissions/${encodeURIComponent(proposal.source_submission_id)}`}>Source #{proposal.source_submission_id}<ArrowRight size={13} /></Link>}</div>
           {proposal.unsupported_reason && <div className="notice notice-warn"><ShieldAlert size={16} />Unsupported: {proposal.unsupported_reason}</div>}
           {proposal.ai_rationale && <div className="proposal-rationale"><b>Proposal rationale</b><p>{proposal.ai_rationale}</p></div>}
-          <div className="proposal-review-grid"><details><summary>Proposed patch</summary><pre>{formatProposalValue(proposal.proposed_patch)}</pre></details><details><summary>Proposed configuration</summary><pre>{formatProposalValue(proposal.proposed_config)}</pre></details><details><summary>Diff summary</summary><pre>{formatProposalValue(proposal.diff_summary)}</pre></details></div>
-          <div className="dry-run-section"><div className="dry-run-heading"><div><b>Dry-run summary</b><small>{hasDryRun ? "Review the impact before applying this proposal." : "Required before the proposal can be merged."}</small></div><button className="button button-secondary" onClick={() => void runDryRun(proposal)} disabled={busyId === proposal.id}>{busyId === proposal.id ? <LoaderCircle className="spin" size={14} /> : <RefreshCw size={14} />}{busyId === proposal.id ? "Working…" : "Run dry-run"}</button></div>
+          <div className="proposal-review-grid"><details open><summary>Proposed patch</summary><pre>{formatProposalValue(proposal.proposed_patch)}</pre></details><details><summary>Proposed configuration</summary><pre>{formatProposalValue(proposal.proposed_config)}</pre></details><details><summary>Diff summary</summary><pre>{formatProposalValue(proposal.diff_summary)}</pre></details></div>
+          <div className="dry-run-section"><div className="dry-run-heading"><div><b>Dry-run summary</b><small>{hasDryRun ? "Check the proposed changes against the reviewer note before merging." : "Required before the proposal can be merged."}</small></div><button className="button button-secondary" onClick={() => void runDryRun(proposal)} disabled={busyId === proposal.id}>{busyId === proposal.id ? <LoaderCircle className="spin" size={14} /> : <RefreshCw size={14} />}{busyId === proposal.id ? "Working…" : "Run dry-run"}</button></div>
             {hasDryRun ? <DryRunSummary report={proposal.dry_run_report} /> : <p className="muted-copy">No dry-run report is available yet.</p>}
             {regressions && <label className="field field-check regression-ack"><input type="checkbox" checked={Boolean(acknowledgements[proposal.id])} onChange={(event) => setAcknowledgements((previous) => ({ ...previous, [proposal.id]: event.target.checked }))} /><span>I reviewed and acknowledge the regressions reported by this dry run.</span></label>}
           </div>

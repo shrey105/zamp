@@ -523,7 +523,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @application.post("/api/vendor/ingestion/classify")
     async def vendor_classify(request: Request, msme: bool = False):
         vendor_portal.owner(request)
-        return await classify_uploads(request, msme)
+        result = await classify_uploads(request, msme)
+        # Keep provider errors and classification diagnostics in the reviewer workspace.
+        fields = ("index", "input_index", "filename", "suggested_slot", "assigned",
+                  "start_page", "end_page", "page_count", "pdf_base64")
+        return {"suggestions": [{key: item[key] for key in fields if key in item} for item in result["suggestions"]],
+                "missing_slots": result["missing_slots"]}
 
     @application.post("/api/vendor/submissions/drafts", status_code=201)
     def vendor_draft(request: Request):

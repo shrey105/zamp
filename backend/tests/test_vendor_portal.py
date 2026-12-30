@@ -1,6 +1,7 @@
 """Separate vendor capability and reviewer access, with real lifecycle integration."""
 import json
 
+import pytest
 from fastapi.testclient import TestClient
 
 from backend.app.main import create_app
@@ -66,14 +67,33 @@ def test_vendor_and_reviewer_are_separate(tmp_path, monkeypatch):
         assert reopened.get(f"/api/vendor/submissions/{sid}").json()["status"]=="approved"
 
 
-def test_vendor_correction_and_history(tmp_path, monkeypatch):
+def test_vendor_bulk_response_omits_provider_diagnostics(tmp_path, monkeypatch):
+    async def unavailable(files, config, msme):
+        return {"missing_slots": ["coi"], "suggestions": [{
+            "index": 0, "filename": "scan.pdf", "suggested_slot": "unknown",
+            "assigned": False, "source": "unavailable", "error_code": "http_503",
+            "message": "private diagnostic", "reason": "private diagnostic",
+        }]}
+
+    monkeypatch.setattr("backend.app.main.classify_bulk", unavailable)
+    with TestClient(create_app(make_settings(tmp_path))) as client:
+        open_vendor(client)
+        result = client.post("/api/vendor/ingestion/classify",
+                             files={"files": ("scan.pdf", sample_pdf("scan"), "application/pdf")})
+        assert result.json()["suggestions"] == [{
+            "index": 0, "filename": "scan.pdf", "suggested_slot": "unknown", "assigned": False,
+        }]
+
+
+@pytest.mark.parametrize("unavailable", [False, True])
+def test_vendor_correction_and_history(tmp_path, monkeypatch, unavailable):
     async def missing_stamp(content,media_type,slot,**kwargs):
         result=await fake_extract(FORM)(content,media_type,slot,**kwargs)
         if slot=="bank_certificate":
             result["signals"]={**result["signals"],"stamp_present":None}
         return result
     monkeypatch.setattr("backend.app.lifecycle.classify_and_extract",missing_stamp)
-    monkeypatch.setattr("backend.app.resubmit_service.classify_and_extract",fake_extract(FORM))
+    monkeypatch.setattr("backend.app.resubmit_service.classify_and_extract",fake_extract(FORM, unavailable))
     with TestClient(create_app(make_settings(tmp_path))) as client:
         open_vendor(client)
         sid=draft(client)
@@ -89,6 +109,12 @@ def test_vendor_correction_and_history(tmp_path, monkeypatch):
         assert result.status_code==202,result.text
         child=result.json()["child_submission_id"]
         receipt=client.get(f"/api/resubmit/{token}/receipt").json()
+        if unavailable:
+            assert receipt["processing_status"] == "technical_failure"
+            assert "http_503" not in json.dumps(receipt)
+            assert "technical_failures" not in receipt
+            return
+        assert receipt["processing_status"] == "complete"
         assert receipt["status"]=="approved" and receipt["run_events"]
         assert client.get(f"/api/vendor/submissions/{child}").json()["status"]=="approved"
         rows=client.get("/api/vendor/submissions").json()["items"]
