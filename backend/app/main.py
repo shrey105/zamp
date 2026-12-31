@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from pydantic import BaseModel, Field
+from email_validator import EmailNotValidError, EmailSyntaxError, validate_email
 from typing import Literal
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, Response
@@ -55,7 +56,7 @@ from .resubmit_service import (
 from .schemas import DiscardAopProposalRequest, MergeAopProposalRequest, ProposeAopRequest, ResubmitLinkRequest
 from .security import UploadTooLarge, UnsafeUpload, inspect_and_sanitize, read_upload_bytes
 from .validators import DOC_TYPES, SUPPORTED_DOCUMENT_TYPES
-from .automation_service import complete_automation, followup_worker
+from .automation_service import automatic_slots, complete_automation, followup_worker, notify_decision
 from .ingestion_service import classify_bulk
 from .gemini import check_gemini
 from .pipeline import _demo_pdf
@@ -216,7 +217,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             except (ValueError,TypeError) as exc:
                 if isinstance(exc,LifecycleError):
                     raise
-                raise HTTPException(422,str(exc)) from exc
+                raise HTTPException(422,"Check the name, state and contact details in this draft.") from exc
         finally:
             await form.close()
 
@@ -234,18 +235,44 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                    (event_now(),submission_id))
                 append_audit_event(connection,submission_id,"VERIFICATION_FAILED",{"status":"processing_failed"})
             return
-        with connect(config.database_path) as connection:
-            row = connection.execute("SELECT status FROM submissions WHERE id=?",(submission_id,)).fetchone()
-        if row and row["status"] != "duplicate_candidate":
-            await complete_automation(config,submission_id,live=True)
+        await complete_automation(config,submission_id,live=True)
+
+    async def check_contact(metadata):
+        # A delivery address belongs to this submission. Never use it to find or merge vendors.
+        value = metadata.get("contact_email")
+        error = "Enter a valid contact email, such as name@company.com."
+        if isinstance(value, str) and value.strip():
+            if not config.check_contact_domain and config.email_delivery == "outbox":
+                return
+            try:
+                await asyncio.to_thread(validate_email, value.strip(), allow_smtputf8=False,
+                                        check_deliverability=True, timeout=4)
+                return
+            except EmailSyntaxError:
+                pass
+            except EmailNotValidError:
+                error = "This domain cannot receive email. Check the spelling after @."
+        raise HTTPException(422, detail={"field": "contact_email", "message": error})
 
     async def queue_verification(submission_id: str, response: Response, background_tasks: BackgroundTasks, *, actor="reviewer"):
-        result = reserve_verification(config,submission_id,actor=actor)
+        with connect(config.database_path) as connection:
+            draft = connection.execute("SELECT metadata_json, parent_submission_id, status FROM submissions WHERE id=?",
+                                       (submission_id,)).fetchone()
+        checked_email = None
+        if draft and draft["status"] == "draft":
+            metadata = json.loads(draft["metadata_json"])
+            # Retrying a legacy case without an email must not block technical recovery.
+            if not draft["parent_submission_id"] or metadata.get("contact_email"):
+                await check_contact(metadata)
+                checked_email = metadata["contact_email"]
+        result = reserve_verification(config,submission_id,actor=actor,checked_email=checked_email)
         if result["queued"]:
             with RunEvents(config.database_path,submission_id).stage("accepted","Saved documents accepted for verification"):
                 pass
             background_tasks.add_task(run_saved,submission_id)
             response.status_code = 202
+        elif result.get("duplicate_candidates"):
+            background_tasks.add_task(notify_decision, config, submission_id)
         return result
 
     @application.post("/api/submissions/{submission_id}/verify")
@@ -272,6 +299,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if not isinstance(metadata, dict):
                 raise HTTPException(status_code=422, detail="metadata_json must be a JSON object")
 
+            if not metadata.get("parent_submission_id") or metadata.get("contact_email"):
+                await check_contact(metadata)
             allowed_fields = set(SUPPORTED_DOCUMENT_TYPES) | {"metadata_json"}
             unexpected = set(form.keys()) - allowed_fields
             if unexpected:
@@ -316,6 +345,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     api_key=config.gemini_api_key,
                     model_name=config.gemini_model,
                     max_upload_bytes=config.max_upload_bytes,
+                    demo_mode=config.onboarding_demo_mode,
                 )
             except LifecycleError:
                 raise
@@ -329,6 +359,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return result
         finally:
             await form.close()
+
+    def request_states(connection):
+        return {r["submission_id"]: r["status"] for r in connection.execute(
+            "SELECT submission_id,status FROM resubmit_tokens WHERE status='USED' OR (status='ACTIVE' AND expires_at>?)",
+            (aop_utc_now(),))}
 
     @application.get("/api/submissions")
     def list_submissions(
@@ -356,6 +391,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             rows = connection.execute(query, params).fetchall()
             summaries = []
             indexed_rows, roots, latest = case_index(connection)
+            requests = request_states(connection)
+            reports = {r["submission_id"]: json.loads(r["report_json"]) for r in connection.execute(
+                "SELECT submission_id,report_json FROM exception_reports")}
             for row in rows:
                 case_latest = latest.get(roots[row["id"]], row["id"])
                 if latest_only and case_latest != row["id"]:
@@ -373,11 +411,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 ).casefold()
                 if term and term not in haystack:
                     continue
+                issues = reports.get(row["id"], {}).get("issues", [])
+                workflow = vendor_portal.next_status(row["status"], None, requests.get(row["id"]), row["decision_source"])
+                if case_latest == row["id"] and row["id"] not in requests and automatic_slots(
+                        row["status"], reports.get(row["id"]), row["decision_source"]):
+                    workflow = "pending_resubmit"
+                if any(i["cause"] == "provider_failure" for i in issues):
+                    workflow = "processing_failed"
                 summaries.append(
                     {
                         "id": row["id"],
                         "parent_submission_id": row["parent_submission_id"],
                         "case_id": roots[row["id"]],
+                        "workflow_status": workflow,
+                        "exception_summary": " · ".join(dict.fromkeys(i.get("title", i["message"]) for i in issues))[:180],
                         "latest_submission_id": case_latest,
                         "latest_status": indexed_rows[case_latest]["status"],
                         "is_latest": case_latest == row["id"],
@@ -422,6 +469,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             events = connection.execute("SELECT * FROM run_events WHERE submission_id=? ORDER BY id", (submission_id,)).fetchall()
             messages = connection.execute("SELECT * FROM vendor_messages WHERE submission_id=? ORDER BY created_at", (submission_id,)).fetchall()
             exceptions = connection.execute("SELECT report_json FROM exception_reports WHERE submission_id=?", (submission_id,)).fetchone()
+            requested = connection.execute("SELECT status FROM resubmit_tokens WHERE submission_id=? ORDER BY created_at DESC LIMIT 1", (submission_id,)).fetchone()
             active_resubmit = connection.execute(
                 """
                 SELECT token, expires_at, required_slots_json, slot_reasons_json
@@ -430,15 +478,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 """,
                 (submission_id, aop_utc_now()),
             ).fetchone()
+        processing = processing_details(submission["status"], documents)
+        request_state = "ACTIVE" if active_resubmit else requested["status"] if requested and requested["status"] == "USED" else None
         return {
             "id": submission["id"],
             **case,
-            **processing_details(submission["status"], documents),
+            **processing,
             "children": [dict(row) for row in children],
             "duplicate_candidates": json.loads(submission["stage2_summary_json"]).get("duplicate_candidates", []),
             "parent_submission_id": submission["parent_submission_id"],
             "aop_version": submission["aop_version"],
             "child_submission_ids": [row["id"] for row in children],
+            "correction_requested": bool(requested),
+            "workflow_status": vendor_portal.next_status(submission["status"], processing["processing_status"], request_state, submission["decision_source"]),
             "active_resubmit_link": (
                 {
                     "token": active_resubmit["token"],
@@ -540,12 +592,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         with connect(config.database_path) as connection:
             rows, roots, latest = case_index(connection)
             items = []
+            requests = request_states(connection)
             for sid in allowed:
                 row = rows[sid]
                 metadata = json.loads(row["metadata_json"])
                 docs = connection.execute("SELECT * FROM documents WHERE submission_id=?", (sid,)).fetchall()
                 processing = processing_details(row["status"], docs)["processing_status"]
+                workflow = vendor_portal.next_status(row["status"], processing, requests.get(sid), row["decision_source"])
+                if workflow == "needs_review" and latest.get(roots[sid]) == sid:
+                    report = connection.execute("SELECT report_json FROM exception_reports WHERE submission_id=?", (sid,)).fetchone()
+                    if report and automatic_slots(row["status"], json.loads(report["report_json"]), row["decision_source"]):
+                        workflow = "pending_resubmit"
                 items.append({"id": sid, "status": row["status"], "processing_status": processing,
+                    "workflow_status": workflow,
                     "legal_name": metadata.get("legal_name") or metadata.get("legal_name_declared", ""),
                     "created_at": row["created_at"], "updated_at": row["updated_at"],
                     "is_latest": latest.get(roots[sid], sid) == sid,
@@ -555,7 +614,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @application.get("/api/vendor/submissions/{submission_id}")
     def vendor_detail(submission_id: str, request: Request):
         vendor_portal.require_owned(config, request, submission_id)
-        return vendor_portal.safe_detail(get_submission(submission_id), vendor_portal.own_ids(config, request))
+        detail = get_submission(submission_id)
+        result = vendor_portal.safe_detail(detail, vendor_portal.own_ids(config, request))
+        report = detail["exception_report"]
+        # Older completed runs may have actionable findings but no token. Reading
+        # a report never creates a token or sends a notification.
+        if detail["is_latest"] and detail["processing_status"] == "complete":
+            slots = automatic_slots(detail["status"], report, detail["decision_source"])
+            if slots and not detail["active_resubmit_link"] and result["workflow_status"] != "processing":
+                result["correction"] = {"url": "", "required_slots": slots,
+                    "slot_reasons": {slot: report["slot_reasons"][slot] for slot in slots}}
+                result["workflow_status"] = "pending_resubmit"
+            if result.get("correction") and report and any(i.get("material") for i in report["issues"]):
+                result["correction"]["review_pending"] = True
+        return result
+
+    @application.post("/api/vendor/submissions/{submission_id}/correction")
+    def vendor_correction(submission_id: str, request: Request):
+        detail = vendor_detail(submission_id, request)
+        correction = detail.get("correction")
+        if not correction or detail["workflow_status"] != "pending_resubmit":
+            raise HTTPException(409, "This application has no pending request.")
+        if correction["url"]:
+            return {"url": correction["url"]}
+        try:
+            link = create_resubmit_link(config.database_path, submission_id, "Automated workflow",
+                allow_correctable_rejected=True, reuse_active=True, scope=correction["required_slots"])
+        except ValueError as exc:
+            raise HTTPException(409, "This request has changed.") from exc
+        return {"url": link["url"]}
 
     @application.put("/api/vendor/submissions/{submission_id}/draft")
     async def vendor_save(submission_id: str, request: Request):
@@ -854,15 +941,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return proposal_record(updated)
 
     @application.post("/api/submissions/{submission_id}/resubmit-link")
-    def create_scoped_resubmit_link(submission_id: str, payload: ResubmitLinkRequest) -> dict[str, Any]:
+    def create_scoped_resubmit_link(submission_id: str, payload: ResubmitLinkRequest, background_tasks: BackgroundTasks) -> dict[str, Any]:
         try:
-            return create_resubmit_link(
+            link = create_resubmit_link(
                 config.database_path,
                 submission_id,
                 payload.reviewer_name,
                 payload.expires_in_days,
                 allow_correctable_rejected=True,
             )
+            background_tasks.add_task(notify_decision, config, submission_id, requested_link=link)
+            return link
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Submission not found") from exc
         except ValueError as exc:

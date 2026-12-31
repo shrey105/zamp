@@ -42,6 +42,7 @@ class Settings:
     max_image_pixels: int
     public_app_url: str = "http://localhost:5173"
     email_delivery: str = "outbox"
+    check_contact_domain: bool = True
     smtp_host: str = ""
     smtp_port: int = 587
     smtp_username: str = ""
@@ -51,9 +52,14 @@ class Settings:
     reviewer_password: str = ""
     reviewer_cookie_secure: bool = False
     reviewer_demo_mode: bool = False
+    onboarding_demo_mode: bool = False
 
     @classmethod
     def from_env(cls) -> Settings:
+        try:
+            smtp_port = int(os.getenv("SMTP_PORT", "587"))
+        except ValueError:
+            smtp_port = 0  # Report a configuration error in the outbox, not at startup.
         return cls(
             mock_mode=os.getenv("MOCK_MODE", "true").strip().lower() in {"1", "true", "yes", "on"},
             gemini_review_enabled=os.getenv("ENABLE_GEMINI_REVIEW", "true").strip().lower() in {"1", "true", "yes", "on"},
@@ -67,11 +73,12 @@ class Settings:
             public_app_url=os.getenv("PUBLIC_APP_URL", "http://localhost:5173").strip(),
             email_delivery=os.getenv("EMAIL_DELIVERY", "outbox").strip().lower(),
             smtp_host=os.getenv("SMTP_HOST", "").strip(),
-            smtp_port=int(os.getenv("SMTP_PORT", "587")),
+            smtp_port=smtp_port,
             smtp_username=os.getenv("SMTP_USERNAME", ""),
             smtp_password=os.getenv("SMTP_PASSWORD", ""),
-            smtp_from=os.getenv("SMTP_FROM", "").strip(),
+            smtp_from=os.getenv("SMTP_FROM", "").strip() or os.getenv("SMTP_USERNAME", "").strip(),
             operations_email=os.getenv("OPERATIONS_EMAIL", "").strip(),
+            onboarding_demo_mode=os.getenv("ONBOARDING_DEMO_MODE", "").strip().lower() == "true",
             reviewer_demo_mode=os.getenv("REVIEWER_DEMO_MODE", "").strip().lower() == "true",
             reviewer_password=os.getenv("REVIEWER_PASSWORD", "").strip(),
             reviewer_cookie_secure=os.getenv("REVIEWER_COOKIE_SECURE", "false").lower() in {"true", "1", "yes"},

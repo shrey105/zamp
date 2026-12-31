@@ -205,6 +205,7 @@ def evaluate_rule_matrix(
     other_submissions: list[dict[str, Any]],
     aop_aliases: dict[str, Any],
     other_document_hashes: Iterable[str] = (),
+    *, allow_similar_names: bool = False,
 ) -> list[dict[str, Any]]:
     checks: list[dict[str, Any]] = []
     aop_config = aop_aliases
@@ -352,7 +353,7 @@ def evaluate_rule_matrix(
             "pass" if state_known else "fail",
             "error",
             f"GST state code maps to {GST_STATE_CODES[gstin[:2]]}" if state_known else "GST state code is not recognized",
-            state_code=gstin[:2],
+            state_code=gstin[:2], **declaration_evidence,
         )
         if state_declared and state_known:
             mapped_state = normalize_name(GST_STATE_CODES[gstin[:2]])
@@ -513,7 +514,6 @@ def evaluate_rule_matrix(
                     used["identity_name_match"] = learned["legal_name"][candidate]
                 if identity_outcomes[-1] != "pass":
                     flagged_names.add(candidate_name)
-                if identity_outcomes[-1] == "fail":
                     conflicting_slots.add(document["slot"])
         candidate_holder = _first_value(fields, "bank_holder", "bank_account_holder", "account_holder")
         trade_name_matches = (
@@ -562,7 +562,7 @@ def evaluate_rule_matrix(
             "Document names match the legal name or approved AOP alias" if identity_status == "pass"
             else "Legal-name identity needs reviewer attention", conflicting_slots=sorted(conflicting_slots))
     if bank_identity_outcomes or not suppress_missing:
-        add("bank_holder_match", bank_identity_status, "error" if bank_identity_status == "fail" else "warning", "Bank holder matches the declared holder or approved AOP alias" if bank_identity_status == "pass" else "Bank-holder identity needs reviewer attention")
+        add("bank_holder_match", bank_identity_status, "error" if bank_identity_status == "fail" else "warning", "Bank holder matches the declared holder or approved AOP alias" if bank_identity_status == "pass" else "Bank-holder identity needs reviewer attention", conflict=bool(flagged_holders))
 
     candidates = {"identity_name_match": flagged_names, "bank_holder_match": flagged_holders}
     for check in checks:
@@ -585,8 +585,9 @@ def evaluate_rule_matrix(
     if normalized_legal or not suppress_missing:
         add(
             "near_duplicate_vendor_name",
-            "review" if similar_vendor_names else "pass",
-            "warning" if similar_vendor_names else "info",
+            "review" if similar_vendor_names and not allow_similar_names else "pass",
+            "warning" if similar_vendor_names and not allow_similar_names else "info",
+            "Similar vendor name allowed for this demo" if similar_vendor_names and allow_similar_names else
             "A similar vendor legal name exists and should be reviewed"
             if similar_vendor_names
             else "No near-duplicate vendor legal names found",
@@ -629,6 +630,10 @@ def evaluate_rule_matrix(
         if strict_form and not usable_evidence(document):
             continue
         fields = _fields(document)
+        expiry = _parse_iso_date(fields.get("expiry_date"))
+        if expiry and expiry < datetime.now(timezone.utc).date():
+            add(f"document_expired_{document['id']}", "fail", "error",
+                "This document has expired.", slot=slot, expiry_date=expiry.isoformat())
         if strict_form:
             expected_fields = {
                 "coi": ("legal_name", "cin"),
@@ -663,7 +668,7 @@ def evaluate_rule_matrix(
             if not matched or strict_form:
                 add(f"{code}_{document['id']}", "pass" if matched else "fail",
                     "info" if matched else "error",
-                    "Supporting identifier matches the declared value" if matched else message, slot=slot)
+                    "Supporting identifier matches the declared value" if matched else message, slot=slot, expected=right, extracted=left)
         if slot == "company_pan":
             compare("document_pan_match", _first_value(fields, "pan"), pan,
                     "PAN on the document does not match submission metadata")
@@ -678,7 +683,7 @@ def evaluate_rule_matrix(
             if not matched or strict_form:
                 add(f"document_gstin_match_{document['id']}", "pass" if matched else "fail",
                     "info" if matched else "error", "GSTIN matches a declared GSTIN" if matched
-                    else "GSTIN on the document is not an exact submitted GSTIN", slot=slot)
+                    else "GSTIN on the document is not an exact submitted GSTIN", slot=slot, expected=gstins, extracted=fields["gstin"])
         if slot in {"bank_certificate", "cancelled_cheque"}:
             compare("document_account_match", _first_value(fields, "account_number", "bank_account_number"),
                     account, "Bank account on the document does not match submission metadata")

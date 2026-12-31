@@ -70,6 +70,18 @@ def public_stages(events):
             for event in events]
 
 
+def next_status(status, processing, request_state, source=None):
+    if request_state == "USED":
+        return "correction_submitted"
+    if processing in {"technical_failure", "interrupted"}:
+        return "processing_failed"
+    if request_state == "ACTIVE" and status in {"rejected", "pending_resubmit", "incomplete", "needs_review"}:
+        return "pending_resubmit"
+    if status in {"incomplete", "pending_resubmit"} or (status == "rejected" and source != "human_override"):
+        return "needs_review"
+    return status
+
+
 def safe_detail(detail, allowed_ids):
     status = detail["status"]
     metadata = detail["metadata"]
@@ -84,6 +96,14 @@ def safe_detail(detail, allowed_ids):
     result["documents"] = [{k: doc[k] for k in ("id", "slot", "original_filename", "media_type")}
                            for doc in detail["documents"]]
     result["run_events"] = public_stages(detail["run_events"])
+    affected = {slot for issue in (detail["exception_report"] or {}).get("issues", [])
+                for slot in issue.get("slots", [])}
+    for doc in result["documents"]:
+        if (status == "approved" or (detail["active_resubmit_link"] and doc["slot"] not in affected
+                and detail["processing_status"] == "complete" and any(
+                    c["status"] == "pass" and (doc["id"] in c["code"] or c["code"].startswith(doc["slot"] + "_"))
+                    for c in detail["rule_matrix"]))):
+            doc["status"] = "passed"
     result["duplicate_matches"] = [{"id": candidate["submission_id"], "status": candidate["status"]}
         for candidate in detail["duplicate_candidates"] if candidate["submission_id"] in allowed_ids]
     # Use the existing authorized, one-use correction workflow. Only expose it for
@@ -92,6 +112,9 @@ def safe_detail(detail, allowed_ids):
     if link and latest == detail["id"] and status in {"pending_resubmit", "incomplete", "rejected", "needs_review"} and detail["processing_status"] == "complete":
         result["correction"] = {"url": link["url"], "required_slots": link["required_slots"],
                                 "slot_reasons": link["slot_reasons"]}
+    result["workflow_status"] = detail["workflow_status"]
+    if result["workflow_status"] == "pending_resubmit" and "correction" not in result:
+        result["workflow_status"] = "correction_submitted"
     if status in {"rejected", "needs_review", "pending_resubmit", "incomplete"} and detail["processing_status"] == "complete":
         messages = {
             "missing_document": "One or more required documents are missing.",
@@ -104,6 +127,11 @@ def safe_detail(detail, allowed_ids):
             "unknown": "Some information requires an additional check.",
         }
         issues = (detail["exception_report"] or {}).get("issues", [])
-        result["next_step_reasons"] = list(dict.fromkeys(messages.get(i.get("cause"), messages["unknown"])
+        result["next_step_reasons"] = list(dict.fromkeys(
+            "The bank details disagree. We need to confirm the intended account before requesting new evidence."
+            if i["check_code"].startswith(("document_account", "document_ifsc", "bank_holder"))
+            else messages.get(i.get("cause"), messages["unknown"])
             for i in issues if i.get("cause") != "provider_failure"))
+    if status == "processing" or any(e["status"] == "running" for e in result["run_events"]):
+        result["workflow_status"] = "processing"
     return result

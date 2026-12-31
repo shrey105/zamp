@@ -211,8 +211,9 @@ def run_case(case: Case, artifact_index, env: Settings, mode: str, *, bulk=False
         with tempfile.TemporaryDirectory(prefix="zamp-eval-") as tmp:
             password = secrets.token_urlsafe(24)
             config = replace(env, database_path=Path(tmp)/"benchmark.sqlite3", upload_dir=Path(tmp)/"uploads",
-                             reviewer_password=password, reviewer_cookie_secure=False,
-                             public_app_url="http://localhost:5173", email_delivery="outbox",
+                             reviewer_password=password, reviewer_cookie_secure=False, onboarding_demo_mode=False,
+                             # The isolated benchmark uses a reserved .invalid address and no external DNS.
+                             public_app_url="http://localhost:5173", email_delivery="outbox", check_contact_domain=False,
                              smtp_host="", smtp_username="", smtp_password="", smtp_from="", operations_email="",
                              mock_mode=mode == "offline", gemini_review_enabled=mode == "live",
                              gemini_api_key=env.gemini_api_key if mode == "live" else "")

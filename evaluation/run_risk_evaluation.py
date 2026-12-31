@@ -40,11 +40,11 @@ def run_profile(config: Settings, profile: str) -> dict:
                            reviewer_cookie_secure=False, database_path=path/"onboarding.sqlite3",
                            upload_dir=path/"uploads", email_delivery="outbox", operations_email="")
         with TestClient(create_app(settings)) as client:
-            client.post("/api/auth/login", json={"password":settings.reviewer_password}).raise_for_status()
-            response = client.post("/api/risk-assessments", data={"vendor_name":vendor},
+            client.post("/api/vendor/session").raise_for_status()
+            response = client.post("/api/vendor/risk-assessments", data={"vendor_name":vendor},
                                    files=[(slot,(slot+".pdf",content,"application/pdf")) for slot,content in pdfs.items()])
             response.raise_for_status()
-            result = client.get("/api/risk-assessments/"+response.json()["id"])
+            result = client.get("/api/vendor/risk-assessments/"+response.json()["id"])
             result.raise_for_status()
             case = result.json()
     report = case.get("report") or {}

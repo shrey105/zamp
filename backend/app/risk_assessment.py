@@ -1,4 +1,4 @@
-"""Standalone reviewer-only risk assessments. No changes to onboarding records or AOP."""
+"""Standalone vendor-session risk assessments. No changes to onboarding records or AOP."""
 from __future__ import annotations
 
 import asyncio
@@ -9,9 +9,8 @@ from datetime import date, datetime, timezone
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
 from starlette.datastructures import UploadFile
-from typing import Literal
+from .vendor_portal import owner
 
 from .config import Settings
 from .db import connect, transaction
@@ -39,6 +38,10 @@ def initialize_risk(config):
           documents_json TEXT NOT NULL, report_json TEXT, review_json TEXT,
           as_of TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
           error TEXT
+        );
+        CREATE TABLE IF NOT EXISTS risk_owners (
+          assessment_id TEXT PRIMARY KEY REFERENCES risk_assessments(id),
+          owner_hash TEXT NOT NULL
         );""")
         con.execute("UPDATE risk_assessments SET status='failed', error='Assessment interrupted by restart', updated_at=? WHERE status='processing'", (now(),))
 
@@ -97,25 +100,42 @@ async def run_assessment(config: Settings, assessment_id: str):
                         (now(), assessment_id))
 
 
-class Review(BaseModel):
-    reviewer_name: str = Field(min_length=1, max_length=100)
-    decision: Literal["accept_risk", "request_information", "decline"]
-    comments: str = Field(min_length=1, max_length=3000)
+def vendor_record(config, assessment_id, owner_hash):
+    with connect(risk_db(config)) as con:
+        owned = con.execute("SELECT 1 FROM risk_owners WHERE assessment_id=? AND owner_hash=?",
+                            (assessment_id, owner_hash)).fetchone()
+    if not owned:
+        raise HTTPException(404, "Risk assessment not found")
+    case = record(config, assessment_id)
+    case.pop("review", None)
+    case["documents"] = {slot: {"filename": doc["filename"], "status": doc["status"]}
+                         for slot, doc in case["documents"].items()}
+    return case
 
 
 def risk_router(config: Settings):
-    router = APIRouter(prefix="/api/risk-assessments", tags=["standalone-risk"])
+    router = APIRouter(prefix="/api/vendor/risk-assessments", tags=["standalone-risk"])
 
     @router.get("")
-    def list_cases():
+    def list_cases(request: Request):
+        key = owner(request)
         with connect(risk_db(config)) as con:
-            ids = [r["id"] for r in con.execute("SELECT id FROM risk_assessments ORDER BY created_at DESC")]
-        return [record(config, id) for id in ids]
+            rows = con.execute("""SELECT a.id, a.vendor_name, a.status, a.created_at, a.report_json
+                FROM risk_assessments a JOIN risk_owners o ON o.assessment_id=a.id
+                WHERE o.owner_hash=? ORDER BY a.created_at DESC""", (key,)).fetchall()
+        cases = []
+        for row in rows:
+            case = dict(row)
+            report = json.loads(case.pop("report_json") or "null")
+            case["report"] = {k: report[k] for k in ("classification", "overall_score", "provisional", "decision")} if report else None
+            cases.append(case)
+        return cases
 
     @router.post("", status_code=202)
     async def create_case(request: Request, background: BackgroundTasks):
+        key = owner(request)
         if config.mock_mode or not config.gemini_review_enabled or not config.gemini_api_key:
-            raise HTTPException(503, "Live risk assessment requires MOCK_MODE=false, ENABLE_GEMINI_REVIEW=true and GEMINI_API_KEY in backend/.env.")
+            raise HTTPException(503, "Risk assessment is unavailable. Please contact the onboarding team.")
         form = await request.form(max_files=6, max_fields=1)
         try:
             vendor = form.get("vendor_name")
@@ -155,18 +175,19 @@ def risk_router(config: Settings):
                 con.execute("""INSERT INTO risk_assessments(id,vendor_name,status,documents_json,as_of,created_at,updated_at)
                                VALUES (?,?,'processing',?,?,?,?)""",
                             (assessment_id, vendor.strip(), json.dumps(docs), date.today().isoformat(), stamp, stamp))
+                con.execute("INSERT INTO risk_owners(assessment_id,owner_hash) VALUES(?,?)", (assessment_id, key))
             background.add_task(run_assessment, config, assessment_id)
-            return record(config, assessment_id)
+            return vendor_record(config, assessment_id, key)
         finally:
             await form.close()
 
     @router.get("/{assessment_id}")
-    def detail(assessment_id: str):
-        return record(config, assessment_id)
+    def detail(assessment_id: str, request: Request):
+        return vendor_record(config, assessment_id, owner(request))
 
     @router.get("/{assessment_id}/documents/{slot}")
-    def document(assessment_id: str, slot: str):
-        case = record(config, assessment_id)
+    def document(assessment_id: str, slot: str, request: Request):
+        case = vendor_record(config, assessment_id, owner(request))
         if slot not in case["documents"] or slot not in DOCUMENTS:
             raise HTTPException(404, "Risk document not found")
         path = path_for(config, assessment_id, slot)
@@ -174,20 +195,5 @@ def risk_router(config: Settings):
             raise HTTPException(404, "The assessment PDF is unavailable.")
         return FileResponse(path, media_type="application/pdf", content_disposition_type="inline",
                             filename=case["documents"][slot]["filename"])
-
-    @router.post("/{assessment_id}/review")
-    def review(assessment_id: str, payload: Review):
-        case = record(config, assessment_id)
-        if case["status"] != "completed":
-            raise HTTPException(409, "Assessment is not complete.")
-        if (case.get("report") or {}).get("decision", {}).get("recommendation") != "human_review_required":
-            raise HTTPException(409, "This assessment has an autonomous AI decision and does not require reviewer approval.")
-        if not payload.reviewer_name.strip() or not payload.comments.strip():
-            raise HTTPException(422, "Reviewer name and comments are required.")
-        review_data = {**payload.model_dump(), "reviewed_at": now()}
-        with transaction(risk_db(config)) as con:
-            con.execute("UPDATE risk_assessments SET review_json=?,updated_at=? WHERE id=?",
-                        (json.dumps(review_data), now(), assessment_id))
-        return record(config, assessment_id)
 
     return router

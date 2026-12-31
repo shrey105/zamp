@@ -5,7 +5,7 @@ import hashlib
 import json
 import uuid
 
-from .case_service import case_details, find_candidates
+from .case_service import case_details, demo_replays, find_candidates
 from .db import connect, transaction
 from .gemini import classify_and_extract, utc_now
 from .pipeline import _save_submission, append_audit_event, normalize_metadata
@@ -183,7 +183,13 @@ def save_draft(config, sid, raw_metadata, files, remove_slots, remove_ids=(), ex
     if not set(remove_slots) <= SUPPORTED_DOCUMENT_TYPES:
         raise LifecycleError(422, "Invalid document slot to remove")
     # A client may not manufacture a parent/case relationship.
-    metadata = normalize_metadata({k:v for k,v in raw_metadata.items() if k != "parent_submission_id"})
+    # Draft text may be incomplete. Validate the address before it can enter verification or the outbox.
+    email = raw_metadata.get("contact_email", "")
+    if not isinstance(email, str) or len(email) > 254:
+        raise LifecycleError(422, "Enter an email address of up to 254 characters.")
+    metadata = normalize_metadata({k:v for k,v in raw_metadata.items() if k not in {"parent_submission_id", "contact_email"}})
+    if email.strip():
+        metadata["contact_email"] = email.strip()
     paths = []
     try:
         with transaction(config.database_path) as connection:
@@ -199,7 +205,7 @@ def save_draft(config, sid, raw_metadata, files, remove_slots, remove_ids=(), ex
             # Preserve legacy manual declaration fields not exposed in the form when editing a revision.
             if metadata.get("declaration_source") != "vendor_form" and previous.get("declaration_source") != "vendor_form":
                 for key, value in previous.items():
-                    if key not in {"parent_submission_id","contact_email"} and metadata.get(key) in (None,"",[]):
+                    if key not in {"parent_submission_id","contact_email","state_declared","legal_name_declared","legal_name"} and metadata.get(key) in (None,"",[]):
                         metadata[key] = value
             if parent:
                 metadata["parent_submission_id"] = parent
@@ -249,6 +255,14 @@ def reserve_scoped_revision(config, token, uploads):
             sid = _new_draft(connection,json.loads(parent["metadata_json"]),parent["id"],"Scoped vendor corrections")
             _clone_documents(connection,parent["id"],sid)
             for slot in required:
+                if slot == "gst_cert":
+                    # A missing registration is additive. Keep other verified GST certificates.
+                    checks = [c for c in json.loads(parent["rule_matrix_json"]) if c["status"] in {"fail", "review"}]
+                    gst = connection.execute("SELECT id, reused_from_document_id FROM documents WHERE submission_id=? AND slot='gst_cert'", (sid,)).fetchall()
+                    affected = [doc["id"] for doc in gst if any(doc["reused_from_document_id"] in c["code"] for c in checks)]
+                    if affected or any(c["code"] == "declared_gstin_evidence_missing" for c in checks):
+                        connection.executemany("DELETE FROM documents WHERE id=?", [(key,) for key in affected])
+                        continue
                 connection.execute("DELETE FROM documents WHERE submission_id=? AND slot=?",(sid,slot))
             inherited = connection.execute("SELECT COUNT(*) FROM documents WHERE submission_id=?",(sid,)).fetchone()[0]
             for row in connection.execute("SELECT * FROM documents WHERE submission_id=?",(sid,)):
@@ -256,6 +270,8 @@ def reserve_scoped_revision(config, token, uploads):
             for slot, files in uploads.items():
                 for file in files:
                     _store_pending(connection, config, sid, {**file, "slot": slot}, paths)
+            if inherited + sum(map(len, uploads.values())) > 32:
+                raise LifecycleError(422, "A submission can contain at most 32 files")
             connection.execute("UPDATE submissions SET status='processing',decision_source='resubmission',updated_at=? WHERE id=?",(utc_now(),sid))
             connection.execute("UPDATE resubmit_tokens SET status='USED',used_by_submission_id=? WHERE token=?",(sid,token))
             connection.execute("UPDATE resubmit_tokens SET status='REVOKED' WHERE submission_id=? AND status='ACTIVE'",(parent["id"],))
@@ -276,21 +292,25 @@ def reserve_scoped_revision(config, token, uploads):
 
 def scoped_receipt(config, token):
     with connect(config.database_path) as connection:
-        row = connection.execute("""SELECT s.id,s.status,s.updated_at FROM resubmit_tokens t
+        row = connection.execute("""SELECT s.id,s.status,s.updated_at,s.decision_source FROM resubmit_tokens t
           JOIN submissions s ON s.id=t.used_by_submission_id WHERE t.token=? AND t.status='USED'
           AND t.expires_at>?""",(token,utc_now())).fetchone()
         if not row:
             raise LifecycleError(404,"No receipt is available for this link")
-        from .vendor_portal import public_stages
+        from .vendor_portal import public_stages, next_status
         events = [dict(event) for event in connection.execute("SELECT * FROM run_events WHERE submission_id=? ORDER BY id", (row["id"],))]
         documents = connection.execute(
             "SELECT id,slot,stage2_json FROM documents WHERE submission_id=?", (row["id"],))
+        processing = processing_details(row["status"], documents.fetchall())["processing_status"]
+        request = connection.execute("SELECT status FROM resubmit_tokens WHERE submission_id=? AND "
+                                     "(status='USED' OR (status='ACTIVE' AND expires_at>?))", (row["id"], utc_now())).fetchone()
+        workflow = next_status(row["status"], processing, request["status"] if request else None, row["decision_source"])
         return {"child_submission_id":row["id"],"status":row["status"],"updated_at":row["updated_at"],
-                "processing_status": processing_details(row["status"], documents.fetchall())["processing_status"],
+                "processing_status": processing, "workflow_status": workflow,
                 "run_events":public_stages(events)}
 
 
-def reserve_verification(config, sid, *, actor="reviewer"):
+def reserve_verification(config, sid, *, actor="reviewer", checked_email=None):
     with transaction(config.database_path) as connection:
         row = connection.execute("SELECT * FROM submissions WHERE id=?",(sid,)).fetchone()
         if not row:
@@ -300,13 +320,28 @@ def reserve_verification(config, sid, *, actor="reviewer"):
             return {"id":latest["latest_submission_id"], "status":latest["latest_status"], "queued":False}
         if row["status"] != "draft":
             return {"id":sid,"status":row["status"],"queued":False}
+        metadata = json.loads(row["metadata_json"])
+        if not row["parent_submission_id"] and not metadata.get("contact_email"):
+            raise LifecycleError(422, "Enter a contact email.")
+        if checked_email is not None and metadata.get("contact_email") != checked_email:
+            raise LifecycleError(409, "The contact email changed. Review your draft and submit again.")
+        from .models import SubmissionMetadata
+        try:
+            SubmissionMetadata.validate_contact_email(metadata.get("contact_email"))
+        except ValueError as exc:
+            raise LifecycleError(422, "Enter a valid contact email.") from exc
+        if actor == "vendor" and metadata.get("declaration_source") == "manual" and not (
+                metadata.get("legal_name_declared") and metadata.get("state_declared")):
+            raise LifecycleError(422, "Enter your legal name and state.")
         docs = [dict(d) for d in connection.execute("SELECT * FROM documents WHERE submission_id=?",(sid,))]
         if not docs:
             raise LifecycleError(422, "Attach at least one document before starting verification")
         for doc in docs:
             _stored_content(config, doc)
         if not row["parent_submission_id"]:
-            matches = find_candidates(connection,sid,json.loads(row["metadata_json"]),docs,before_extraction=True)
+            repeats = demo_replays(connection, sid, docs) if config.onboarding_demo_mode else set()
+            matches = find_candidates(connection,sid,json.loads(row["metadata_json"]),docs,
+                                      before_extraction=True, excluded=repeats)
             if matches:
                 connection.execute("UPDATE submissions SET status='duplicate_candidate',stage2_summary_json=?,updated_at=? WHERE id=?",
                                   (json.dumps({"duplicate_candidates":matches,"source":"existing_vendor_lookup"}),utc_now(),sid))
@@ -357,6 +392,6 @@ async def verify_persisted(config, sid, *, extractor=None):
     with events.stage("rule_matrix","Running deterministic checks on the saved vendor documents") as event:
         result = _save_submission(config.database_path, config.upload_dir,sid,submission["parent_submission_id"],
                                   json.loads(submission["metadata_json"]),files,source=submission["decision_source"],
-                                  detect_existing=True)
+                                  detect_existing=True, demo_mode=config.onboarding_demo_mode)
         event["message"] = f"Verification finished: {result['status']}"
     return result

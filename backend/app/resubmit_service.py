@@ -61,6 +61,68 @@ def _check_slot(check: dict[str, Any], documents: list[Any]) -> str | None:
     return None
 
 
+LABELS = {item["id"]: item["name"] for item in DOC_TYPES}
+FIELDS = {"legal_name": "legal name", "pan": "PAN", "gstin": "GSTIN", "gstins": "GSTINs",
+          "cin": "CIN", "udyam_number": "Udyam number", "ifsc": "IFSC",
+          "account_number": "account number", "bank_holder": "account holder",
+          "state_declared": "state", "is_msme": "MSME registration status"}
+MATCH_FIELDS = {"document_account_match": "account_number", "document_ifsc_match": "ifsc",
+                "document_pan_match": "pan", "document_cin_match": "cin",
+                "document_gstin_match": "gstin", "document_udyam_match": "udyam_number"}
+
+
+def correction_advice(check, documents):
+    """Only controlled text may reach a vendor. Unmapped exceptions stay with reviewers."""
+    code = check.get("check_code") or check.get("code", "")
+    evidence = check.get("evidence") or {}
+    slot = _check_slot(check, documents)
+    if code == "required_documents":
+        return {key: f"{LABELS[key]} is missing. Upload a complete, legible copy."
+                for key in evidence.get("missing_slots", []) if key in LABELS}
+    if code == "identity_name_match":
+        return {key: "The company name differs from the declared legal name. Confirm the registered name and provide matching evidence."
+                for key in evidence.get("conflicting_slots", []) if key in LABELS}
+    if code == "bank_holder_match" and evidence.get("conflict", True):
+        return {key: "The account holder could not be matched. Confirm the registered account holder with your bank and provide current proof."
+                for key in ("bank_certificate", "cancelled_cheque")}
+    if slot not in LABELS:
+        return {}
+    if code.endswith(("_signature_present", "_stamp_present")) or code == "cancelled_cheque_mark":
+        mark = "signature" if "signature" in code else "company stamp" if "stamp" in code else "CANCELLED marking"
+        reason = f"The required {mark} is missing or unclear. Upload a copy with the {mark} clearly visible."
+    elif code.startswith("classification_"):
+        found = LABELS.get(evidence.get("classified"))
+        reason = (f"This appears to be {found}." if found else "The document type could not be confirmed.")
+        reason += f" Upload a clear copy of {LABELS[slot]} with all pages."
+    elif code.startswith("document_expired_"):
+        reason = f"This document expired on {evidence['expiry_date']}. Upload a renewed, valid copy."
+    elif code.startswith("bank_letter_age"):
+        reason = f"The issue date is missing or outside the accepted period. Upload a dated bank letter issued in the last {evidence['max_age_days']} days."
+    elif code.startswith(("evidence_fields_missing", "form_declarations", "stage2_review")):
+        fields = ", ".join(FIELDS[key] for key in evidence.get("missing_fields", []) if key in FIELDS)
+        reason = (f"Missing or unreadable details: {fields}." if fields else "Some details could not be read reliably.")
+        reason += " Upload a clear, complete copy with all required details visible."
+    elif code == "declared_gstin_evidence_missing":
+        reason = "A declared GSTIN has no matching certificate. Upload the missing registration certificate."
+    elif code.startswith(tuple(MATCH_FIELDS)):
+        key = next(field for prefix, field in MATCH_FIELDS.items() if code.startswith(prefix))
+        def masked(value):
+            return "••••" + str(value)[-4:] if isinstance(value, str) and len(value) > 4 else ""
+        left, right = masked(evidence.get("expected")), masked(evidence.get("extracted"))
+        values = f" (declared {left}, document {right})" if left and right and left != right else ""
+        reason = f"The {FIELDS[key]} differs from the declaration{values}."
+        reason += (" Confirm the intended payment details with your bank and provide matching bank evidence."
+                   if key in {"account_number", "ifsc"} else " Confirm the registered details and upload matching evidence.")
+    elif code.startswith(("gstin_mod36", "gstin_state_")):
+        reason = "The GSTIN has an invalid state code or checksum. Check the registration number and upload a corrected copy."
+    elif "format" in code:
+        field = evidence.get("field") or next((k for k in FIELDS if code.startswith(k)), "")
+        reason = f"The {FIELDS.get(field, 'identifier')} format is invalid. Check the original and upload a legible, corrected copy."
+    else:
+        return {}
+    return {slot: reason}
+
+
 def derive_flagged_slots(database_path: Path, submission_id: str) -> tuple[list[str], dict[str, list[str]]]:
     with connect(database_path) as connection:
         submission = connection.execute(
@@ -108,43 +170,21 @@ def derive_flagged_slots(database_path: Path, submission_id: str) -> tuple[list[
     existing_slots = {row["slot"] for row in documents}
     for slot in sorted(_required_slots(metadata, documents, config) - existing_slots):
         label = next((item["name"] for item in DOC_TYPES if item["id"] == slot), slot)
-        flag(slot, f"Upload the missing required {label}.")
+        flag(slot, f"{label} is missing. Upload a complete, legible copy.")
 
     for document in documents:
         stage2 = json.loads(document["stage2_json"] or "{}")
         ingest_status = stage2.get("ingest_status")
         if ingest_status and ingest_status != "OK":
-            flag(document["slot"], f"Replace this file: document processing status is {ingest_status.lower()}.")
-        classification = document["classification"]
-        if classification and classification != "unknown" and classification != document["slot"]:
-            flag(document["slot"], "Upload the correct document for this slot.")
+            flag(document["slot"], "The file could not be read. Upload a clear, complete copy.")
+
 
     for check in checks:
-        code = str(check.get("check_code") or check.get("code") or "")
-        if check.get("status") != "fail":
-            if check.get("status") != "review" or not (code.startswith(("evidence_fields_missing_", "form_declarations_missing",
-                 "classification_")) or code.endswith(("_signature_present","_stamp_present")) or code == "cancelled_cheque_mark"):
-                continue
-        evidence = check.get("evidence") or {}
-        if code == "identity_name_match" and evidence.get("conflicting_slots"):
-            for slot in evidence["conflicting_slots"]:
-                if slot in existing_slots:
-                    flag(slot, "The legal name on this document conflicts with the declared legal name.")
-            continue
-        if code == "required_documents":
-            for slot in evidence.get("missing_slots", []):
-                if isinstance(slot, str):
-                    label = next((item["name"] for item in DOC_TYPES if item["id"] == slot), slot)
-                    flag(slot, f"Upload the missing required {label}.")
-            continue
-        if code in {"ifsc_format", "account_number_format", "bank_holder_match"} and evidence.get("slot") != "cbre_vendor_form":
-            for bank_slot in ("bank_certificate", "cancelled_cheque"):
-                flag(bank_slot, str(check.get("message") or "Bank details require correction."))
-            continue
-        slot = _check_slot(check, documents)
-        if slot:
-            message = str(check.get("message") or "This document did not pass verification.")
-            flag(slot, message)
+        if check.get("status") in {"fail", "review"}:
+            if check.get("check_code") == "bank_certificate_signature_present" and check["status"] == "fail":
+                flag("bank_certificate", "Bank letter signature is missing")
+            for slot, reason in correction_advice(check, documents).items():
+                flag(slot, reason)
 
     return sorted(reasons), {slot: reasons[slot] for slot in sorted(reasons)}
 
@@ -154,21 +194,26 @@ def create_resubmit_link(
     submission_id: str,
     reviewer_name: str,
     expires_in_days: int = 7,
-    *, allow_correctable_rejected: bool = False, reuse_active: bool = False,
+    *, allow_correctable_rejected: bool = False, reuse_active: bool = False, scope: list[str] | None = None,
 ) -> dict[str, Any]:
     required_slots, slot_reasons = derive_flagged_slots(database_path, submission_id)
+    if scope is not None:
+        required_slots = sorted(set(required_slots).intersection(scope))
+        slot_reasons = {slot: slot_reasons[slot] for slot in required_slots}
     now = datetime.now(timezone.utc)
     token = secrets.token_urlsafe(24)
     created_at = now.isoformat()
     expires_at = (now + timedelta(days=expires_in_days)).isoformat()
     with transaction(database_path) as connection:
         submission = connection.execute(
-            "SELECT status,rule_matrix_json FROM submissions WHERE id = ?", (submission_id,)
+            "SELECT status,decision_source,rule_matrix_json FROM submissions WHERE id = ?", (submission_id,)
         ).fetchone()
         if not submission:
             raise KeyError(submission_id)
         if any(check.get("code") == "extraction_unavailable" for check in json.loads(submission["rule_matrix_json"])):
             raise ValueError("Recover technical extraction failures before requesting vendor document corrections")
+        if scope is not None and submission["decision_source"] == "human_override" and submission["status"] != "pending_resubmit":
+            raise ValueError("This case has been reviewed")
         if not required_slots:
             raise ValueError("No corrective document slots were identified")
         allowed_statuses = {"pending_resubmit", "incomplete", "needs_review"}

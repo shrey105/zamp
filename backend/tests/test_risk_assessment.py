@@ -261,7 +261,7 @@ def test_extraction_from_actual_demo_pdf(tmp_path,monkeypatch):
     assert doc["status"]=="read" and facts["credit_rating"]["value"]=="AA"
 
 
-def test_review_history_isolation_and_access(tmp_path,monkeypatch):
+def test_vendor_risk_history_isolation_and_access(tmp_path,monkeypatch):
     config=replace(make_settings(tmp_path),mock_mode=False,gemini_api_key="fake-test-key")
     vendor,pdfs=documents("low",date.today())
     async def extracted(config,slot,vendor,filename,content,years):
@@ -271,31 +271,38 @@ def test_review_history_isolation_and_access(tmp_path,monkeypatch):
     stub_ai(monkeypatch,dict.fromkeys(CATEGORIES,12),"recommended")
     with ReviewerClient(create_app(config)) as client:
         before=client.get("/api/submissions").json()
+        assert client.get("/api/risk-assessments").status_code==404
+        assert client.get("/api/vendor/risk-assessments").status_code==401
+        client.post("/api/vendor/session").raise_for_status()
         files=[(slot,(slot+".pdf",data,"application/pdf")) for slot,data in pdfs.items()]
         data={"vendor_name":vendor}
-        created=client.post("/api/risk-assessments",data=data,files=files)
+        created=client.post("/api/vendor/risk-assessments",data=data,files=files)
         assert created.status_code==202,created.text
         aid=created.json()["id"]
-        result=client.get("/api/risk-assessments/"+aid).json()
+        result=client.get("/api/vendor/risk-assessments/"+aid).json()
         assert result["status"]=="completed" and result["report"]["decision"]["recommendation"]=="recommended"
-        assert len(client.get("/api/risk-assessments").json())==1
-        assert client.get(f"/api/risk-assessments/{aid}/documents/balance_sheet").content==pdfs["balance_sheet"]
-        assert client.get(f"/api/risk-assessments/{aid}/documents/balance_sheet").headers["content-disposition"].startswith("inline")
+        assert len(client.get("/api/vendor/risk-assessments").json())==1
+        assert client.get(f"/api/vendor/risk-assessments/{aid}/documents/balance_sheet").content==pdfs["balance_sheet"]
+        assert client.get(f"/api/vendor/risk-assessments/{aid}/documents/balance_sheet").headers["content-disposition"].startswith("inline")
         review={"reviewer_name":"Reviewer","decision":"request_information","comments":"Need more evidence"}
-        assert client.post(f"/api/risk-assessments/{aid}/review",json=review).status_code==409
-        incomplete=client.post("/api/risk-assessments",data=data,files=[f for f in files if f[0]!="credit_report"])
+        assert client.post(f"/api/vendor/risk-assessments/{aid}/review",json=review).status_code==404
+        incomplete=client.post("/api/vendor/risk-assessments",data=data,files=[f for f in files if f[0]!="credit_report"])
         assert incomplete.status_code==202
         incomplete_id=incomplete.json()["id"]
-        assert client.get(f"/api/risk-assessments/{incomplete_id}/documents/credit_report").status_code == 404
-        assert client.get(f"/api/risk-assessments/{incomplete_id}").json()["report"]["decision"]["recommendation"]=="human_review_required"
-        reviewed=client.post(f"/api/risk-assessments/{incomplete_id}/review",json=review)
-        assert reviewed.status_code==200 and reviewed.json()["review"]["decision"]=="request_information"
+        assert client.get(f"/api/vendor/risk-assessments/{incomplete_id}/documents/credit_report").status_code == 404
+        assert client.get(f"/api/vendor/risk-assessments/{incomplete_id}").json()["report"]["decision"]["recommendation"]=="human_review_required"
+        reviewed=client.post(f"/api/vendor/risk-assessments/{incomplete_id}/review",json=review)
+        assert reviewed.status_code==404
         assert client.get("/api/submissions").json()==before
-        client.post("/api/auth/logout")
-        assert client.get("/api/risk-assessments").status_code==401
-        assert client.get(f"/api/risk-assessments/{aid}/documents/balance_sheet").status_code==401
+        token=client.cookies.get("zamp_vendor")
     with ReviewerClient(create_app(config)) as client:
-        assert client.get("/api/risk-assessments/"+incomplete_id).json()["review"]["decision"]=="request_information"
+        client.post("/api/vendor/session").raise_for_status()
+        assert client.get("/api/vendor/risk-assessments").json()==[]
+        assert client.get(f"/api/vendor/risk-assessments/{aid}").status_code==404
+        assert client.get(f"/api/vendor/risk-assessments/{aid}/documents/balance_sheet").status_code==404
+    with ReviewerClient(create_app(config)) as client:
+        client.cookies.set("zamp_vendor",token,path="/api/vendor")
+        assert len(client.get("/api/vendor/risk-assessments").json())==2
 
 
 def test_financial_quote_numeric_containment():

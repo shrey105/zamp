@@ -62,7 +62,7 @@ The SQLite database and uploaded files are created locally under `backend\data` 
 - The home page opens **My submissions** at `/vendor`. Start an application, upload documents individually or in bulk, confirm the proposed document types, and submit. Drafts and verification history remain accessible after refreshing or restarting the app.
 - The vendor sees simple, real stage progress (received, reading, checking, preparing result, next steps), plain-language status and any requested corrections. Technical interruptions can be retried without re-uploading files. The vendor history can include previous verification revisions.
 - The vendor portal uses a random HTTP-only, SameSite-Strict browser capability tied to roots created in that browser. It is not an email/PAN login. A clean browser or a cleared/expired cookie starts a separate empty portal; old reviewer-created cases are not claimed automatically. Scoped correction links still work independently.
-- **Reviewer sign in** opens the password-protected workspace at `/reviewer`. Reviewers can see all cases, detailed reports, evidence, AI diagnostics, exception analysis, overrides, communications, AOP learning, and the separate risk assessment module. Vendor APIs return only a limited view of browser-owned cases, and cannot access reviewer-only operations.
+- **Reviewer sign in** opens the password-protected workspace at `/reviewer`. Reviewers can see all cases, detailed reports, evidence, AI diagnostics, exception analysis, overrides, communications, and AOP learning. Vendor APIs return only a limited view of browser-owned cases, and cannot access reviewer-only operations.
 - This is a local case-study demo, not production account management. No new external services or credentials are required.
 
 ## Reviewer workflows
@@ -117,7 +117,24 @@ The extraction service checks PAN, GSTIN, CIN, Udyam, IFSC and account-number ev
 
 ### Vendor communications and follow-ups
 
-Default `EMAIL_DELIVERY=outbox` records notifications as **simulated**, including with live Gemini. No email leaves the application. The outbox shows the recipient, subject, body and explicit delivery status. For local SMTP staging only, set `MOCK_MODE=false`, `EMAIL_DELIVERY=smtp`, `PUBLIC_APP_URL` to a reachable HTTPS URL, `SMTP_HOST`, `SMTP_PORT` (STARTTLS), `SMTP_FROM` and optional login credentials. Set `OPERATIONS_EMAIL` for escalation. Do not expose this local shared-reviewer MVP publicly or send actual vendor data without adding access controls, consent, and an approved transport.
+### Vendor email setup
+
+By default, `EMAIL_DELIVERY=outbox` records simulated messages in the reviewer report. The recipient is a contact for that application only. A shared inbox can receive updates for many vendors. Every revision uses its own submission reference, and the latest correction email lists only outstanding documents. Keep correction links private because they authorize document replacement.
+
+For Gmail delivery, enable Google 2-Step Verification and [create an app password](https://myaccount.google.com/apppasswords). Set these values in your local `backend/.env` and restart the backend.
+
+```dotenv
+MOCK_MODE=false
+EMAIL_DELIVERY=smtp
+PUBLIC_APP_URL=https://your-demo-host.example
+SMTP_HOST=smtp.gmail.com
+SMTP_PORT=587
+SMTP_USERNAME=your-address@gmail.com
+SMTP_PASSWORD=your-app-password
+SMTP_FROM=your-address@gmail.com
+```
+
+Replace the example URL with the reachable HTTPS frontend origin that serves the portal and proxies /api. SMTP requires HTTPS links and uses STARTTLS. Never commit credentials. Use synthetic documents for this demo. Set `EMAIL_DELIVERY=outbox` and restart to stop live delivery. Failed delivery is recorded on the submission and does not change the verification result.
 
 An in-process worker checks the outbox and outstanding active tokens every minute while the server is running. It records one reminder after 48 hours and one escalation after five days if no child has been submitted. Duplicate notifications of the same decision/type are suppressed per submission. Simulated or successfully sent initial notices are eligible; no recipient, SMTP failure or unknown delivery is explicitly recorded instead of claiming delivery. The workflow does not automatically resend on an ambiguous SMTP outcome.
 
@@ -133,7 +150,7 @@ An in-process worker checks the outbox and outstanding active tokens every minut
 
 1. In `backend/.env`, use `MOCK_MODE=false`, `ENABLE_GEMINI_REVIEW=true`, and a model enabled for your own API key (for example, `GEMINI_MODEL=gemini-3.1-flash-lite` if available).
 2. Restart the backend, open **New submission**, and click **Test Gemini**. This makes one real request using a generated blank PDF and the same structured-output extraction endpoint; it does not send vendor documents or expose the API key.
-3. Leave **Extract vendor declarations from the uploaded form** enabled and upload the completed CBRE vendor form and supporting files separately. The form is the independent source of declared details; supporting files are checked against it. The contact email is optional. In the result, expand **Vendor form declarations** and read the execution timeline.
+3. Leave **Extract vendor declarations from the uploaded form** enabled and upload the completed CBRE vendor form and supporting files separately. The form is the independent source of declared details; supporting files are checked against it. Enter a contact email for notifications. You can reuse the same address for different vendors. The application checks syntax and the mail domain on submission without verifying mailbox ownership. In the result, expand **Vendor form declarations** and read the execution timeline.
 4. HTTP errors, incomplete responses, and malformed model output are reported explicitly; unavailable evidence produces reviewer attention rather than fabricated identifier mismatches. Transient transport failures receive at most two additional attempts (2s and 4s exponential backoff with jitter; bounded Retry-After is respected). Permanent request/configuration failures and invalid model responses are not retried. No model fallback is performed. The existing bounded targeted field re-reading is retained. Document extraction still uses 400 output tokens; AOP drafting remains at 1200. The new prompt version ignores old extraction cache results, and uncertain/incomplete responses are not cached.
 
 For ordinary repeated tests, reopen the existing vendor case from **Submissions**, then use **Rerun verification**; no new PDFs, database reset, or duplicate-rule bypass is necessary. Use isolated database/upload paths only when you deliberately need an independent clean test workspace. For example, add these lines to `backend/.env` (replace any existing entries), then restart the backend:
@@ -177,6 +194,12 @@ For the real extraction path start with `python evaluation/run_evaluation.py --m
 It uses your existing Gemini configuration. The offline run never calls Gemini,
 modifies your vendor database, or sends email.
 
+## Repeating a demo
+
+Set `ONBOARDING_DEMO_MODE=true` in `backend/.env` and restart the backend. Similar company names alone are advisory. In the same vendor browser, a new application using the exact same completed vendor form can reuse the demo documents. Other browser sessions, unrelated cases and inconsistencies in the application still undergo duplicate and verification checks. Set the flag to false to restore normal behavior.
+
 ## Standalone vendor risk assessment
+
+Open **Risk assessment** in the vendor portal at `/vendor/risk`. Reports and PDFs belong to the browser session that created the assessment. Earlier reviewer-only records stay private.
 
 See [RISK_ASSESSMENT.md](RISK_ASSESSMENT.md) for the hybrid AI/RAG workflow, reusable synthetic documents, autonomous recommendations and isolated live smoke tests.

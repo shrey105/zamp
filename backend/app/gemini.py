@@ -16,7 +16,7 @@ from .db import connect, transaction
 from .validators import (SUPPORTED_DOCUMENT_TYPES, is_valid_pan, is_valid_cin, is_valid_gstin,
                          is_valid_ifsc, is_valid_account_number, is_valid_udyam)
 
-PROMPT_VERSION = "submission-stage2-generate-content-v4"
+PROMPT_VERSION = "submission-stage2-generate-content-v5"
 EXTRACTABLE_FIELDS = (
     "legal_name",
     "pan",
@@ -26,7 +26,7 @@ EXTRACTABLE_FIELDS = (
     "ifsc",
     "account_number",
     "bank_holder",
-    "issue_date",
+    "expiry_date", "issue_date",
     "bank_letter_date", "state_declared", "entity_type",
 )
 SIGNAL_FIELDS = ("signature_present", "stamp_present", "cancelled_mark_present")
@@ -95,7 +95,7 @@ def _packet_payload(content: bytes, pages: int) -> dict[str, Any]:
 def build_generate_payload(content: bytes, media_type: str, slot: str, focus: tuple[str, ...] = ()) -> dict[str, Any]:
     if slot.startswith("packet:"):
         return _packet_payload(content, int(slot.split(":")[1]))
-    fields = tuple(dict.fromkeys((*EXTRACTABLE_FIELDS, "gstins", "is_msme"))) if slot == "auto" else SLOT_FIELDS[slot]
+    fields = tuple(dict.fromkeys((*EXTRACTABLE_FIELDS, "gstins", "is_msme"))) if slot == "auto" else (*SLOT_FIELDS[slot], "expiry_date")
     signal_names = SIGNAL_FIELDS if slot == "auto" else SLOT_SIGNALS.get(slot, SIGNAL_FIELDS)
     field_schema = {key: {"type": ["string", "null"]} for key in fields}
     if "gstins" in fields:
@@ -119,6 +119,9 @@ def build_generate_payload(content: bytes, media_type: str, slot: str, focus: tu
                    "(true or false only if stated), entity type and Udyam if stated. Do not infer state or MSME status.")
     if slot == "auto":
         prompt += " Return unknown for ambiguous or mixed document types; extraction is not required for auto classification."
+    if slot != "auto":
+        prompt += (" Only return expiry_date for an explicit expiration of this document itself in YYYY-MM-DD."
+                   " Ignore unrelated dates, issue dates and deadlines. Omit if uncertain.")
     if focus:
         prompt += " Targeted re-reading: focus on " + ", ".join(focus) + "."
     return {

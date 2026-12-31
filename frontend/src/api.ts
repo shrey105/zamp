@@ -112,11 +112,15 @@ export interface ExceptionReport {
   source: string;
   human_review_required: boolean;
   requested_slots: string[];
-  issues: Array<{ check_code: string; status: string; message: string; cause: string; human_review: boolean;
+  issues: Array<{ title?: string; slots?: string[]; expected?: unknown; actual?: unknown; action?: string;
+    severity?: string; review_reason?: string; sources?: {id:string;page?:number}[]; check_code: string; status: string; message: string; cause: string; human_review: boolean;
     ai_suggestion?: { cause: string; explanation: string; recommended_action: string } }>;
 }
 
 export interface Submission {
+  workflow_status?: string;
+  exception_summary?: string;
+  correction_requested?: boolean;
   id: string;
   vendor_name?: string;
   company_name?: string;
@@ -280,6 +284,8 @@ export interface DemoSeedResult {
   submissions: Submission[];
 }
 
+export class ContactEmailError extends Error {}
+
 export class ApiError extends Error {
   status: number;
   constructor(message: string, status: number) {
@@ -290,6 +296,7 @@ export class ApiError extends Error {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const publicRoute = path.startsWith("/vendor/") || path.startsWith("/resubmit/");
   let response: Response;
   try {
     response = await fetch(`/api${path}`, {
@@ -299,19 +306,38 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
         : { "Content-Type": "application/json", ...init?.headers },
     });
   } catch {
-    throw new ApiError("Could not reach the API. Check that the FastAPI server is running.", 0);
+    throw new ApiError("Connection lost. Check your connection and try again.", 0);
   }
   if (!response.ok) {
     const body = await response.text();
     let detail = body;
     try {
       const parsed = JSON.parse(body) as { detail?: unknown; message?: unknown };
+      if (response.status === 422 && typeof parsed.detail === "object" && parsed.detail !== null &&
+          "field" in parsed.detail && parsed.detail.field === "contact_email" &&
+          "message" in parsed.detail && typeof parsed.detail.message === "string") {
+        throw new ContactEmailError(parsed.detail.message);
+      }
       detail = String(parsed.detail ?? parsed.message ?? body);
-    } catch {
+    } catch (error) {
+      if (error instanceof ContactEmailError) throw error;
       // Keep the response text when it is not JSON.
     }
     if (response.status === 401 && !path.startsWith("/auth/") && !path.startsWith("/resubmit/") && !path.startsWith("/vendor/")) {
       window.dispatchEvent(new Event("zamp-auth-required"));
+    }
+    if (publicRoute) {
+      const messages: Record<number,string> = {
+        400:"Check that each file is a readable PDF, JPG or PNG without a password.",
+        401:"Refresh the page to reopen your vendor session.",
+        403:"This update is managed by the onboarding team.",
+        404:"This application or request is unavailable in this browser.",
+        409:"This application has changed. Reopen the latest version in My submissions.",
+        410:detail.includes("expired")?"This link has expired.":"This link has been used or replaced.",
+        413:"The upload is too large. Choose smaller files.",
+        422:"Check the form details and attach the requested documents before continuing.",
+      };
+      throw new ApiError(messages[response.status] ?? "We couldn’t complete that request. Please try again.", response.status);
     }
     throw new ApiError(detail || `Request failed (${response.status})`, response.status);
   }
@@ -808,7 +834,7 @@ export const api = {
   async verifyDraft(id:string): Promise<Submission> {
     return normalizeSubmission(await request<unknown>(`/submissions/${encodeURIComponent(id)}/verify`,{method:"POST"}));
   },
-  resubmitReceipt: (token:string) => request<{child_submission_id:string;status:string;processing_status:string;updated_at:string;run_events?:RunEvent[]}>(`/resubmit/${encodeURIComponent(token)}/receipt`),
+  resubmitReceipt: (token:string) => request<{child_submission_id:string;status:string;workflow_status?:string;processing_status:string;updated_at:string;run_events?:RunEvent[]}>(`/resubmit/${encodeURIComponent(token)}/receipt`),
 
   async documentTypes(): Promise<DocumentType[]> {
     const value = await request<unknown>("/doc-types");
@@ -955,9 +981,10 @@ export function statusTone(value?: string): string {
   return "neutral";
 }
 
-export type VendorCorrection = {url:string; required_slots:string[]; slot_reasons:Record<string,string[]>};
+export type VendorCorrection = {url:string; review_pending?:boolean; required_slots:string[]; slot_reasons:Record<string,string[]>};
 export type VendorSubmission = Submission & {correction?:VendorCorrection; next_step_reasons?:string[]; duplicate_matches?:{id:string;status:string}[]};
 export const vendorApi = {
+  correction: (id:string) => request<{url:string}>(`/vendor/submissions/${encodeURIComponent(id)}/correction`,{method:"POST"}),
   session: () => request<{ready:boolean}>("/vendor/session", {method:"POST"}),
   async createDraft(): Promise<Submission> {return normalizeSubmission(await request("/vendor/submissions/drafts",{method:"POST"}));},
   async saveDraft(id:string, data:FormData): Promise<Submission> {return normalizeSubmission(await request(`/vendor/submissions/${encodeURIComponent(id)}/draft`,{method:"PUT",body:data}));},
