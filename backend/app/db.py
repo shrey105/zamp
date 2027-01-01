@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
+from datetime import datetime, timezone
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Generator
 
 
 SCHEMA = """
@@ -240,7 +241,14 @@ def _migrate_legacy_tables(connection: sqlite3.Connection) -> None:
     connection.execute("DROP INDEX IF EXISTS idx_one_active_aop")
 
 
-def connect(database_path: Path) -> sqlite3.Connection:
+def hosted():
+    return os.getenv("SUPABASE_DEPLOYMENT", "").lower() == "true"
+
+
+def connect(database_path: Path):
+    if hosted():
+        from .postgres import connection
+        return connection()
     database_path.parent.mkdir(parents=True, exist_ok=True)
     connection = sqlite3.connect(database_path, timeout=15, factory=_ClosingConnection)
     connection.row_factory = sqlite3.Row
@@ -250,18 +258,22 @@ def connect(database_path: Path) -> sqlite3.Connection:
 
 def initialize_database(database_path: Path) -> None:
     with connect(database_path) as connection:
-        connection.execute("PRAGMA journal_mode = WAL")
-        _migrate_legacy_tables(connection)
-        connection.executescript(SCHEMA)
-        _migrate_columns(connection)
+        if hosted():
+            from .postgres import initialize
+            initialize(connection, SCHEMA)
+        else:
+            connection.execute("PRAGMA journal_mode = WAL")
+            _migrate_legacy_tables(connection)
+            connection.executescript(SCHEMA)
+            _migrate_columns(connection)
         latest = connection.execute("SELECT COALESCE(MAX(version), 0) AS version FROM aop_versions").fetchone()
         if int(latest["version"]) == 0:
             connection.execute(
                 """
                 INSERT INTO aop_versions(version, is_active, aliases_json, created_by, change_reason, created_at)
-                VALUES (1, 1, ?, 'system', 'Initial empty AOP', datetime('now'))
+                VALUES (1, 1, ?, 'system', 'Initial empty AOP', ?)
                 """,
-                (json.dumps({"legal_names": [], "bank_holders": []}),),
+                (json.dumps({"legal_names": [], "bank_holders": []}), datetime.now(timezone.utc).isoformat()),
             )
 
 
@@ -278,14 +290,7 @@ def _migrate_columns(connection: sqlite3.Connection) -> None:
 
 
 @contextmanager
-def transaction(database_path: Path) -> Generator[sqlite3.Connection, None, None]:
-    connection = connect(database_path)
-    try:
+def transaction(database_path: Path):
+    with connect(database_path) as connection:
         connection.execute("BEGIN IMMEDIATE")
         yield connection
-        connection.commit()
-    except Exception:
-        connection.rollback()
-        raise
-    finally:
-        connection.close()

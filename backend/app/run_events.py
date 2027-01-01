@@ -19,10 +19,10 @@ class RunEvents:
     def stage(self, stage, message):
         with transaction(self.database_path) as conn:
             cursor = conn.execute(
-                "INSERT INTO run_events(submission_id,stage,status,message,started_at) VALUES (?,?,'running',?,?)",
+                "INSERT INTO run_events(submission_id,stage,status,message,started_at) VALUES (?,?,'running',?,?) RETURNING id",
                 (self.submission_id, stage, message, now()),
             )
-            event_id = cursor.lastrowid
+            event_id = cursor.fetchone()["id"]
         start = monotonic()
         result = {"message": message}
         status = "completed"

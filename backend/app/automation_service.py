@@ -290,7 +290,7 @@ async def enqueue_message(config, submission_id, kind, recipient, subject, body)
     status = "queued" if _valid_email(recipient) else "no_recipient"
     with transaction(config.database_path) as conn:
         cursor = conn.execute(
-            "INSERT OR IGNORE INTO vendor_messages(id,submission_id,kind,recipient,subject,body,status,created_at) VALUES (?,?,?,?,?,?,?,?)",
+            "INSERT INTO vendor_messages(id,submission_id,kind,recipient,subject,body,status,created_at) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(submission_id,kind) DO NOTHING",
             (str(uuid.uuid4()), submission_id, kind, recipient, subject, body, status, now()),
         )
         if not cursor.rowcount:

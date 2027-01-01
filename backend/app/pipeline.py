@@ -11,6 +11,7 @@ from typing import Any
 
 from pypdf import PdfWriter
 
+from . import storage
 from .db import connect, transaction
 from .case_service import case_details, demo_replays, find_candidates
 from .declarations import DECLARATION_KEYS, extraction_unavailable, resolve_vendor_declarations
@@ -191,8 +192,7 @@ def _save_submission(
                 continue
             storage_name = str(uuid.uuid4())
             path = upload_dir / storage_name
-            with path.open("xb") as target:
-                target.write(item["content"])
+            storage.save(path, item["content"])
             stored_paths.append(path)
             prepared.append(
                 {
@@ -377,7 +377,7 @@ def _save_submission(
         return {"id": submission_id, "status": status, "document_count": len(prepared), "created_at": now}
     except Exception:
         for path in stored_paths:
-            path.unlink(missing_ok=True)
+            storage.discard(path)
         raise
 
 
@@ -436,9 +436,12 @@ async def create_submission(
             except (ValueError, TypeError, AttributeError) as exc:
                 raise MissingParentDocument(f"Stored file for {row['slot']} is unavailable") from exc
             path = (root / storage_name).resolve()
-            if path.parent != root or not path.is_file():
+            if path.parent != root:
                 raise MissingParentDocument(f"Stored file for {row['slot']} is unavailable")
-            content = path.read_bytes()
+            try:
+                content = storage.read(path)
+            except FileNotFoundError as error:
+                raise MissingParentDocument(f"Stored file for {row['slot']} is unavailable") from error
             if len(content) > max_upload_bytes or hashlib.sha256(content).hexdigest() != row["sha256"]:
                 raise MissingParentDocument(f"Stored file for {row['slot']} failed integrity validation")
             try:

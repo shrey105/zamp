@@ -8,8 +8,9 @@ import uuid
 from datetime import date, datetime, timezone
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
-from fastapi.responses import FileResponse
+from urllib.parse import quote
 from starlette.datastructures import UploadFile
+from . import storage
 from .vendor_portal import owner
 
 from .config import Settings
@@ -31,9 +32,7 @@ def risk_db(config):
     return config.database_path.with_name(config.database_path.stem + "-risk.sqlite3")
 
 
-def initialize_risk(config):
-    with connect(risk_db(config)) as con:
-        con.executescript("""CREATE TABLE IF NOT EXISTS risk_assessments (
+RISK_SCHEMA = """CREATE TABLE IF NOT EXISTS risk_assessments (
           id TEXT PRIMARY KEY, vendor_name TEXT NOT NULL, status TEXT NOT NULL,
           documents_json TEXT NOT NULL, report_json TEXT, review_json TEXT,
           as_of TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
@@ -42,7 +41,12 @@ def initialize_risk(config):
         CREATE TABLE IF NOT EXISTS risk_owners (
           assessment_id TEXT PRIMARY KEY REFERENCES risk_assessments(id),
           owner_hash TEXT NOT NULL
-        );""")
+        );"""
+
+
+def initialize_risk(config):
+    with connect(risk_db(config)) as con:
+        con.executescript(RISK_SCHEMA)
         con.execute("UPDATE risk_assessments SET status='failed', error='Assessment interrupted by restart', updated_at=? WHERE status='processing'", (now(),))
 
 
@@ -74,7 +78,7 @@ async def run_assessment(config: Settings, assessment_id: str):
         async with limiter:
             try:
                 accepted, info = await extract_document(config, slot, case["vendor_name"], doc["filename"],
-                                                        path_for(config, assessment_id, slot).read_bytes(), expected_years(as_of))
+                                                        await asyncio.to_thread(storage.read, path_for(config, assessment_id, slot)), expected_years(as_of))
                 return slot, accepted, info
             except Exception as exc:
                 # Provider/parse failures are data availability problems, not adverse risk evidence.
@@ -165,17 +169,24 @@ def risk_router(config: Settings):
                 raise HTTPException(422, "Upload at least one document.")
             assessment_id = str(uuid.uuid4())
             docs = {}
-            for slot, (filename, content) in uploads.items():
-                path = path_for(config, assessment_id, slot)
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(content)
-                docs[slot] = {"filename": filename, "status": "processing"}
-            stamp = now()
-            with transaction(risk_db(config)) as con:
-                con.execute("""INSERT INTO risk_assessments(id,vendor_name,status,documents_json,as_of,created_at,updated_at)
-                               VALUES (?,?,'processing',?,?,?,?)""",
-                            (assessment_id, vendor.strip(), json.dumps(docs), date.today().isoformat(), stamp, stamp))
-                con.execute("INSERT INTO risk_owners(assessment_id,owner_hash) VALUES(?,?)", (assessment_id, key))
+            saved = []
+            try:
+                for slot, (filename, content) in uploads.items():
+                    path = path_for(config, assessment_id, slot)
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    await asyncio.to_thread(storage.save, path, content)
+                    saved.append(path)
+                    docs[slot] = {"filename": filename, "status": "processing"}
+                stamp = now()
+                with transaction(risk_db(config)) as con:
+                    con.execute("""INSERT INTO risk_assessments(id,vendor_name,status,documents_json,as_of,created_at,updated_at)
+                                   VALUES (?,?,'processing',?,?,?,?)""",
+                                (assessment_id, vendor.strip(), json.dumps(docs), date.today().isoformat(), stamp, stamp))
+                    con.execute("INSERT INTO risk_owners(assessment_id,owner_hash) VALUES(?,?)", (assessment_id, key))
+            except Exception:
+                for path in saved:
+                    await asyncio.to_thread(storage.discard, path)
+                raise
             background.add_task(run_assessment, config, assessment_id)
             return vendor_record(config, assessment_id, key)
         finally:
@@ -191,9 +202,9 @@ def risk_router(config: Settings):
         if slot not in case["documents"] or slot not in DOCUMENTS:
             raise HTTPException(404, "Risk document not found")
         path = path_for(config, assessment_id, slot)
-        if not path.is_file():
-            raise HTTPException(404, "The assessment PDF is unavailable.")
-        return FileResponse(path, media_type="application/pdf", content_disposition_type="inline",
-                            filename=case["documents"][slot]["filename"])
+        filename = quote(case["documents"][slot]["filename"], safe="")
+        return storage.preview(path, "application/pdf", {
+            "Content-Disposition": f"inline; filename*=UTF-8''{filename}",
+            "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
 
     return router

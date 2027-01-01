@@ -5,6 +5,7 @@ import hashlib
 import json
 import uuid
 
+from . import storage
 from .case_service import case_details, demo_replays, find_candidates
 from .db import connect, transaction
 from .gemini import classify_and_extract, utc_now
@@ -44,10 +45,10 @@ def _stored_content(config, row):
         name = str(uuid.UUID(row["storage_name"]))
         root = config.upload_dir.resolve()
         path = (root / name).resolve()
-        if path.parent != root or not path.is_file() or path.stat().st_size > config.max_upload_bytes:
+        if path.parent != root:
             raise ValueError("unsafe file")
-        content = path.read_bytes()
-        if hashlib.sha256(content).hexdigest() != row["sha256"]:
+        content = storage.read(path)
+        if len(content) > config.max_upload_bytes or hashlib.sha256(content).hexdigest() != row["sha256"]:
             raise ValueError("hash mismatch")
         return content
     except (OSError, ValueError, TypeError) as exc:
@@ -131,9 +132,8 @@ def open_revision(config, submission_id, mode, reason, *, actor="reviewer"):
 def _store_pending(connection, config, sid, file, paths):
     name = str(uuid.uuid4())
     path = config.upload_dir / name
-    with path.open("xb") as output:
-        paths.append(path)
-        output.write(file["content"])
+    storage.save(path, file["content"])
+    paths.append(path)
     connection.execute("""INSERT INTO documents(id,submission_id,slot,original_filename,storage_name,media_type,
        size_bytes,sha256,classification,stage2_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
         (str(uuid.uuid4()),sid,file["slot"],safe_original_filename(file["original_filename"]),name,file["media_type"],
@@ -164,7 +164,7 @@ def reserve_live_submission(config, metadata, files):
                 _clone_documents(connection, parent, sid)
                 for slot in {f["slot"] for f in files} - {"gst_cert"}:
                     connection.execute("DELETE FROM documents WHERE submission_id=? AND slot=?", (sid, slot))
-                retained = connection.execute("SELECT COUNT(*) FROM documents WHERE submission_id=?", (sid,)).fetchone()[0]
+                retained = connection.execute("SELECT COUNT(*) AS n FROM documents WHERE submission_id=?", (sid,)).fetchone()["n"]
                 if retained + len(files) > 32:
                     raise LifecycleError(422, "A submission can contain at most 32 files")
                 for row in connection.execute("SELECT * FROM documents WHERE submission_id=?", (sid,)):
@@ -174,7 +174,7 @@ def reserve_live_submission(config, metadata, files):
                 _store_pending(connection, config, sid, file, paths)
     except BaseException:
         for path in paths:
-            path.unlink(missing_ok=True)
+            storage.discard(path)
         raise
     return {"id": sid, "status": "processing", "created_at": started}
 
@@ -223,13 +223,13 @@ def save_draft(config, sid, raw_metadata, files, remove_slots, remove_ids=(), ex
                 if connection.execute("SELECT 1 FROM documents WHERE submission_id=? AND slot=? AND sha256=?",(sid,file["slot"],sha)).fetchone():
                     continue
                 _store_pending(connection, config, sid, file, paths)
-            if connection.execute("SELECT COUNT(*) FROM documents WHERE submission_id=?",(sid,)).fetchone()[0] > 32:
+            if connection.execute("SELECT COUNT(*) AS n FROM documents WHERE submission_id=?",(sid,)).fetchone()["n"] > 32:
                 raise LifecycleError(422,"A submission can contain at most 32 files")
             connection.execute("UPDATE submissions SET metadata_json=?,updated_at=? WHERE id=?", (json.dumps(metadata),utc_now(),sid))
             append_audit_event(connection,sid,"DRAFT_SAVED",{"changed_slots": sorted(slots | {item["slot"] for item in files}),"removed_document_ids":list(remove_ids)},actor)
     except BaseException:
         for path in paths:
-            path.unlink(missing_ok=True)
+            storage.discard(path)
         raise
     return {"id": sid,"status":"draft"}
 
@@ -264,7 +264,7 @@ def reserve_scoped_revision(config, token, uploads):
                         connection.executemany("DELETE FROM documents WHERE id=?", [(key,) for key in affected])
                         continue
                 connection.execute("DELETE FROM documents WHERE submission_id=? AND slot=?",(sid,slot))
-            inherited = connection.execute("SELECT COUNT(*) FROM documents WHERE submission_id=?",(sid,)).fetchone()[0]
+            inherited = connection.execute("SELECT COUNT(*) AS n FROM documents WHERE submission_id=?",(sid,)).fetchone()["n"]
             for row in connection.execute("SELECT * FROM documents WHERE submission_id=?",(sid,)):
                 _stored_content(config,row)
             for slot, files in uploads.items():
@@ -281,11 +281,11 @@ def reserve_scoped_revision(config, token, uploads):
             append_audit_event(connection,sid,"RESUBMISSION_RECEIVED",payload,"vendor")
     except LifecycleError as exc:
         for path in paths:
-            path.unlink(missing_ok=True)
+            storage.discard(path)
         raise ResubmitTokenError(exc.status,str(exc)) from exc
     except BaseException:
         for path in paths:
-            path.unlink(missing_ok=True)
+            storage.discard(path)
         raise
     return {**payload,"message":"Your corrections are saved and verification has started."}
 

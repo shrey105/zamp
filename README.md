@@ -2,6 +2,8 @@
 
 A local-first vendor onboarding MVP with deterministic document checks, an append-only review trail, and an optional Gemini extraction/review path. By default, the application runs in mock mode and does not need an API key.
 
+See [Render Free and Supabase Free deployment](RENDER.md) for hosted setup and the optional one-time import.
+
 ## Requirements
 
 - Windows 10/11

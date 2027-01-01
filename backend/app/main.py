@@ -3,6 +3,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+from pathlib import Path
+from collections import deque
+from time import monotonic
+from fastapi.staticfiles import StaticFiles
 from contextlib import suppress
 import uuid
 from contextlib import asynccontextmanager
@@ -16,10 +21,11 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request, Res
 from fastapi.responses import FileResponse, JSONResponse
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
+from . import storage
 from .config import Settings
 from .reviewer_auth import install_auth
 from . import vendor_portal
-from .risk_assessment import initialize_risk, risk_router
+from .risk_assessment import initialize_risk, risk_router, risk_db
 from .case_service import case_details, case_index
 from .lifecycle import (LifecycleError, create_draft, save_draft, open_revision, reserve_verification,
                         verify_persisted, reserve_live_submission, reserve_scoped_revision, scoped_receipt)
@@ -93,6 +99,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_application: FastAPI):
+        if storage.hosted():
+            if not all(os.getenv(k, "").strip() for k in ("DATABASE_URL", "SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY")):
+                raise RuntimeError("Missing Supabase deployment settings")
+            if config.mock_mode or not config.gemini_api_key or not config.gemini_review_enabled:
+                raise RuntimeError("Hosted deployment requires live Gemini")
+            if not config.reviewer_cookie_secure or len(config.reviewer_password) < 12 or not config.public_app_url.startswith("https://"):
+                raise RuntimeError("Configure secure cookies, reviewer password and HTTPS app URL")
+            storage.check_bucket()
         config.database_path.parent.mkdir(parents=True, exist_ok=True)
         config.upload_dir.mkdir(parents=True, exist_ok=True)
         initialize_database(config.database_path)
@@ -119,6 +133,34 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     install_auth(application, config)
     application.include_router(risk_router(config))
 
+    if os.getenv("PUBLIC_DEMO_LIMITS", "").lower() == "true":
+        writes, jobs = deque(), deque()
+
+        @application.middleware("http")
+        async def demo_limits(request: Request, call_next):
+            path = request.url.path.rstrip("/")
+            if path.startswith("/api/") and request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+                size = request.headers.get("content-length", "0")
+                if not size.isdecimal() or len(size) > 12 or "transfer-encoding" in request.headers:
+                    return JSONResponse({"detail": "A fixed request size is required."}, 411)
+                if int(size) > 50 * 1024 * 1024:
+                    return JSONResponse({"detail": "Upload fewer files at once (50 MiB maximum)."}, 413)
+                expensive = request.method == "POST" and (
+                    path.endswith(("/verify", "/retry", "/classify", "/risk-assessments",
+                                   "/feedback", "/override", "/propose", "/gemini"))
+                    or path.startswith("/api/resubmit/") or path == "/api/submissions")
+                current = monotonic()
+                for queue, seconds, cap in [(writes, 60, 120), (jobs, 3600, 30)]:
+                    if queue is jobs and not expensive:
+                        continue
+                    while queue and queue[0] <= current - seconds:
+                        queue.popleft()
+                    if len(queue) >= cap:
+                        return JSONResponse({"detail": "Demo usage limit reached. Please try again later."},
+                                            429, headers={"Retry-After": str(int(queue[0]+seconds-current)+1)})
+                    queue.append(current)
+            return await call_next(request)
+
     @application.exception_handler(LifecycleError)
     async def lifecycle_error(_request: Request, exc: LifecycleError):
         return JSONResponse({"detail": str(exc)}, status_code=exc.status)
@@ -132,12 +174,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
     @application.get("/api/health")
-    def health() -> dict[str, str]:
+    def health(response: Response) -> dict[str, str]:
         try:
             with connect(config.database_path) as connection:
-                connection.execute("SELECT 1").fetchone()
+                connection.execute("SELECT 1 FROM submissions LIMIT 1")
+            with connect(risk_db(config)) as connection:
+                connection.execute("SELECT 1 FROM risk_assessments LIMIT 1")
             db_status = "ok"
         except Exception:
+            response.status_code = 503
             db_status = "unavailable"
         return {
             "status": "ok" if db_status == "ok" else "degraded",
@@ -672,7 +717,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {k: result[k] for k in ("id", "status")}
 
     @application.get("/api/documents/{document_id}/file")
-    def preview_document(document_id: str) -> FileResponse:
+    def preview_document(document_id: str) -> Response:
         with connect(config.database_path) as connection:
             row = connection.execute("SELECT * FROM documents WHERE id = ?", (document_id,)).fetchone()
         if not row:
@@ -683,12 +728,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Document file not found") from exc
         root = config.upload_dir.resolve()
         path = (root / storage_name).resolve()
-        if path.parent != root or not path.is_file():
+        if path.parent != root:
             raise HTTPException(status_code=404, detail="Document file not found")
         extension = {"application/pdf": "pdf", "image/jpeg": "jpg", "image/png": "png"}.get(row["media_type"])
         if not extension:
             raise HTTPException(status_code=415, detail="Unsupported preview media type")
-        return FileResponse(
+        return storage.preview(
             path,
             media_type=row["media_type"],
             headers={
@@ -886,7 +931,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise HTTPException(status_code=400, detail="Acknowledge the regression risks before merging this proposal")
             proposed = json.loads(proposal["proposed_config_json"])
             aliases = proposed.get("aliases") or {"legal_names": [], "bank_holders": []}
-            merged_version = int(connection.execute("SELECT COALESCE(MAX(version), 0) + 1 FROM aop_versions").fetchone()[0])
+            merged_version = int(connection.execute("SELECT COALESCE(MAX(version), 0) + 1 AS n FROM aop_versions").fetchone()["n"])
             connection.execute(
                 """
                 INSERT INTO aop_versions(
@@ -1036,6 +1081,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if str(exc).strip("'") == submission_id:
                 raise HTTPException(status_code=404, detail="Submission not found") from exc
             raise HTTPException(status_code=404, detail="Submission has no parent resubmission") from exc
+
+    if dist := os.getenv("FRONTEND_DIST"):
+        root = Path(dist)
+        application.mount("/assets", StaticFiles(directory=root / "assets"), name="assets")
+
+        @application.get("/{path:path}", include_in_schema=False)
+        def spa(path: str):
+            if path.split("/", 1)[0] == "api":
+                raise HTTPException(404, "Unknown API endpoint")
+            return FileResponse(root / "index.html", headers={"Cache-Control": "no-cache"})
 
     return application
 

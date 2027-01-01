@@ -9,6 +9,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
+from . import storage
 from .aop_service import active_aop_config, normalize_aop_config
 from .db import connect, transaction
 from .gemini import classify_and_extract, utc_now
@@ -396,9 +397,12 @@ async def process_resubmission(
                 continue
             storage_name = str(uuid.UUID(row["storage_name"]))
             path = (upload_dir.resolve() / storage_name).resolve()
-            if path.parent != upload_dir.resolve() or not path.is_file():
+            if path.parent != upload_dir.resolve():
                 raise ResubmitTokenError(409, f"Previously accepted document for {row['slot']} is unavailable")
-            content = path.read_bytes()
+            try:
+                content = storage.read(path)
+            except FileNotFoundError as error:
+                raise ResubmitTokenError(409, f"Previously accepted document for {row['slot']} is unavailable") from error
             if hashlib.sha256(content).hexdigest() != row["sha256"]:
                 raise ResubmitTokenError(409, f"Previously accepted document for {row['slot']} failed integrity validation")
             inherited.append(dict(row))
@@ -425,8 +429,7 @@ async def process_resubmission(
                 storage_name = str(uuid.uuid4())
                 path = upload_dir / storage_name
                 path.parent.mkdir(parents=True, exist_ok=True)
-                with path.open("xb") as target:
-                    target.write(item["content"])
+                storage.save(path, item["content"])
                 written_paths.append(path)
                 new_documents.append(
                     {
@@ -441,7 +444,7 @@ async def process_resubmission(
                 )
     except Exception:
         for path in written_paths:
-            path.unlink(missing_ok=True)
+            storage.discard(path)
         raise
 
     metadata = normalize_metadata(parent_metadata)
@@ -614,7 +617,7 @@ async def process_resubmission(
             append_audit_event(connection, child_id, "RESUBMISSION_RECEIVED", event_payload, "vendor")
     except Exception:
         for path in written_paths:
-            path.unlink(missing_ok=True)
+            storage.discard(path)
         raise
     return {
         "child_submission_id": child_id,
