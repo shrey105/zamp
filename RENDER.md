@@ -9,18 +9,26 @@ Use synthetic documents. Render serves React and FastAPI at one HTTPS origin. No
 3. Open **Connect ? Session pooler**. Copy the PostgreSQL URI for port **5432**. Substitute the percent-encoded database password and append `?sslmode=require`. Use the exact hostname and username shown. The application uses session settings, so do not select transaction pooling.
 4. Copy the project URL and a backend-only key from Project Settings ? API Keys. Use a secret key (`sb_secret_...`) or legacy `service_role`. Never put either key in Vite variables. The app creates a private `zamp` schema automatically. Keep it out of the Data API exposed schemas.
 
-## 2. Optional import before the first deployment
+## 2. Import or repair local history
 
-Skip this step to start empty. The importer requires a new destination without a `zamp` schema. Stop the local app, back up both SQLite files and uploads, and use the current database format. Only upload data you are authorized to transfer.
+Stop the local app and pause edits during migration. Back up the databases and uploads. Use a private terminal and the same PostgreSQL session pooler URI, Supabase URL, server key and bucket as Render. Keep the local SQLite and upload paths in backend/.env. From the repository root in PowerShell run
 
-In a temporary local terminal, set `SUPABASE_DEPLOYMENT=true`, `DATABASE_URL`, `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` and `SUPABASE_BUCKET` from below. Keep the original local `DATABASE_PATH` and `UPLOAD_DIR` in backend/.env. From the repository root with the local virtual environment activated run
-
-```sh
-python -m pip install -r backend/requirements.txt
-python -m backend.app.import_supabase
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r backend/requirements.txt
+.\.venv\Scripts\python.exe -m backend.app.import_supabase --local
+.\.venv\Scripts\python.exe -m backend.app.import_supabase --prompt
 ```
 
-Close that terminal afterward. The importer reads SQLite in read-only mode, copies the linked files, checks their contents and imports the histories, AOP versions, feedback, tokens, outbox and risk records. It excludes reviewer login sessions. It does not copy browser cookies. A localhost vendor cannot reopen imported private history from a new Render browser session. Reviewers retain access to imported onboarding submissions. Existing links in old message bodies retain their original host. New links use the deployment URL.
+The second command inspects SQLite and verifies local files. The third is a read-only preview. Confirm the destination, table counts and missing files, then run
+
+```powershell
+.\.venv\Scripts\python.exe -m backend.app.import_supabase --prompt --apply
+.\.venv\Scripts\python.exe -m backend.app.import_supabase --prompt --verify
+```
+
+The prompt requests missing settings for this process only. Skip `--prompt` if the shell already has all four settings and `SUPABASE_DEPLOYMENT=true`. Existing rows take precedence. Conflicting identities, ownership, learned configurations, divergent feedback or changed object contents stop the import. The importer never deletes remote objects. If interrupted, repeat the preview and apply steps. Files uploaded before a database rollback are verified and reused. Verification compares source identities and document contents, so the destination can legitimately contain more records.
+
+Reviewer sessions are excluded. Sign in at `/reviewer` to check imported onboarding submissions. A localhost vendor cookie cannot move to Render. Vendor history and risk assessments stay scoped to the original browser token. The importer never grants another browser access. Old message links retain their original host.
 
 ## 3. Render
 
