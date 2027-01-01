@@ -391,6 +391,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     model_name=config.gemini_model,
                     max_upload_bytes=config.max_upload_bytes,
                     demo_mode=config.onboarding_demo_mode,
+                    allow_duplicates=config.allow_duplicate_demo_submissions,
                 )
             except LifecycleError:
                 raise

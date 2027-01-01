@@ -53,6 +53,7 @@ class Settings:
     reviewer_cookie_secure: bool = False
     reviewer_demo_mode: bool = False
     onboarding_demo_mode: bool = False
+    allow_duplicate_demo_submissions: bool = False
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -78,6 +79,7 @@ class Settings:
             smtp_password=os.getenv("SMTP_PASSWORD", ""),
             smtp_from=os.getenv("SMTP_FROM", "").strip() or os.getenv("SMTP_USERNAME", "").strip(),
             operations_email=os.getenv("OPERATIONS_EMAIL", "").strip(),
+            allow_duplicate_demo_submissions=os.getenv("ALLOW_DUPLICATE_DEMO_SUBMISSIONS", "").strip().lower() == "true",
             onboarding_demo_mode=os.getenv("ONBOARDING_DEMO_MODE", "").strip().lower() == "true",
             reviewer_demo_mode=os.getenv("REVIEWER_DEMO_MODE", "").strip().lower() == "true",
             reviewer_password=os.getenv("REVIEWER_PASSWORD", "").strip(),

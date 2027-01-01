@@ -58,9 +58,10 @@ REVIEWER_COOKIE_SECURE=true
 PUBLIC_DEMO_LIMITS=true
 REVIEWER_DEMO_MODE=false
 ONBOARDING_DEMO_MODE=false
+ALLOW_DUPLICATE_DEMO_SUBMISSIONS=false
 ```
 
-For repeat demo uploads set `ONBOARDING_DEMO_MODE=true`. Leave `PUBLIC_APP_URL` unset for Render's automatic `RENDER_EXTERNAL_URL`, or set it to your custom HTTPS origin. Do not copy local SMTP credentials. Hosted notifications are simulated and saved in PostgreSQL. Local development keeps SQLite, filesystem uploads and optional SMTP by default.
+For repeat demo uploads set `ALLOW_DUPLICATE_DEMO_SUBMISSIONS=true` in the Render service environment and deploy the change. Start a new application. Previous decisions remain unchanged. This bypass applies across sessions and performs fresh extraction even for identical PDFs. Disable it after the demo. No Supabase migration is needed. Leave `PUBLIC_APP_URL` unset for Render's automatic `RENDER_EXTERNAL_URL`, or set it to your custom HTTPS origin. Do not copy local SMTP credentials. Hosted notifications are simulated and saved in PostgreSQL. Local development keeps SQLite, filesystem uploads and optional SMTP by default.
 
 Deploy and check `/api/health` for `ok` and `gemini`. This checks both table sets. Private bucket access is checked at startup. Open `/vendor`, reload `/vendor/risk/new`, sign in at `/reviewer` and confirm a synthetic draft survives a redeploy.
 

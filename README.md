@@ -198,7 +198,9 @@ modifies your vendor database, or sends email.
 
 ## Repeating a demo
 
-Set `ONBOARDING_DEMO_MODE=true` in `backend/.env` and restart the backend. Similar company names alone are advisory. In the same vendor browser, a new application using the exact same completed vendor form can reuse the demo documents. Other browser sessions, unrelated cases and inconsistencies in the application still undergo duplicate and verification checks. Set the flag to false to restore normal behavior.
+Set `ALLOW_DUPLICATE_DEMO_SUBMISSIONS=true` in the backend environment and restart the service. Choose **New application** for each run. This setting skips cross-application duplicate checks across all browser sessions, including matches against imported records. Each new run uses its own application ID, performs fresh extraction and applies the current approved AOP rules. This can increase Gemini usage. Checks within the application and browser access restrictions still apply.
+
+Leave the flag unset or false for normal duplicate prevention. The older `ONBOARDING_DEMO_MODE` setting only makes similar names advisory.
 
 ## Standalone vendor risk assessment
 

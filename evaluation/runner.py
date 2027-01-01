@@ -212,6 +212,7 @@ def run_case(case: Case, artifact_index, env: Settings, mode: str, *, bulk=False
             password = secrets.token_urlsafe(24)
             config = replace(env, database_path=Path(tmp)/"benchmark.sqlite3", upload_dir=Path(tmp)/"uploads",
                              reviewer_password=password, reviewer_cookie_secure=False, onboarding_demo_mode=False,
+                             allow_duplicate_demo_submissions=False,
                              # The isolated benchmark uses a reserved .invalid address and no external DNS.
                              public_app_url="http://localhost:5173", email_delivery="outbox", check_contact_domain=False,
                              smtp_host="", smtp_username="", smtp_password="", smtp_from="", operations_email="",

@@ -6,7 +6,7 @@ import json
 import uuid
 
 from . import storage
-from .case_service import case_details, demo_replays, find_candidates
+from .case_service import case_details, find_candidates
 from .db import connect, transaction
 from .gemini import classify_and_extract, utc_now
 from .pipeline import _save_submission, append_audit_event, normalize_metadata
@@ -338,10 +338,9 @@ def reserve_verification(config, sid, *, actor="reviewer", checked_email=None):
             raise LifecycleError(422, "Attach at least one document before starting verification")
         for doc in docs:
             _stored_content(config, doc)
-        if not row["parent_submission_id"]:
-            repeats = demo_replays(connection, sid, docs) if config.onboarding_demo_mode else set()
-            matches = find_candidates(connection,sid,json.loads(row["metadata_json"]),docs,
-                                      before_extraction=True, excluded=repeats)
+        if not row["parent_submission_id"] and not config.allow_duplicate_demo_submissions:
+            matches = find_candidates(connection, sid, json.loads(row["metadata_json"]), docs,
+                                      before_extraction=True)
             if matches:
                 connection.execute("UPDATE submissions SET status='duplicate_candidate',stage2_summary_json=?,updated_at=? WHERE id=?",
                                   (json.dumps({"duplicate_candidates":matches,"source":"existing_vendor_lookup"}),utc_now(),sid))
@@ -375,7 +374,7 @@ async def verify_persisted(config, sid, *, extractor=None):
             stage = await extract_with_retries(extractor or classify_and_extract,{**doc,"content":content},
                 gst_budget=gst_remaining,events=events,mock_mode=config.mock_mode or not config.gemini_review_enabled,
                 api_key=config.gemini_api_key,model_name=config.gemini_model,database_path=config.database_path,
-                force_extract=bool(stage.get("force_extract")))
+                force_extract=bool(stage.get("force_extract")) or (config.allow_duplicate_demo_submissions and not submission["parent_submission_id"]))
             # Commit each completed reading before starting the next provider call.
             # If the process crashes, this checkpoint survives independently of the final matrix.
             with transaction(config.database_path) as connection:
@@ -392,6 +391,7 @@ async def verify_persisted(config, sid, *, extractor=None):
     with events.stage("rule_matrix","Running deterministic checks on the saved vendor documents") as event:
         result = _save_submission(config.database_path, config.upload_dir,sid,submission["parent_submission_id"],
                                   json.loads(submission["metadata_json"]),files,source=submission["decision_source"],
-                                  detect_existing=True, demo_mode=config.onboarding_demo_mode)
+                                  detect_existing=True, demo_mode=config.onboarding_demo_mode,
+                                  allow_duplicates=config.allow_duplicate_demo_submissions)
         event["message"] = f"Verification finished: {result['status']}"
     return result

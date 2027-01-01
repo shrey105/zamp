@@ -13,7 +13,7 @@ from pypdf import PdfWriter
 
 from . import storage
 from .db import connect, transaction
-from .case_service import case_details, demo_replays, find_candidates
+from .case_service import case_details, find_candidates
 from .declarations import DECLARATION_KEYS, extraction_unavailable, resolve_vendor_declarations
 from .fixtures import demo_fixtures
 from .gemini import classify_and_extract, utc_now
@@ -124,7 +124,6 @@ def normalize_metadata(raw_metadata: dict[str, Any]) -> dict[str, Any]:
 def _other_submissions(
     connection: sqlite3.Connection,
     submission_id: str,
-    excluded=(),
 ) -> tuple[list[dict[str, Any]], list[str]]:
     rows = connection.execute(
         "SELECT id, parent_submission_id, metadata_json, status FROM submissions ORDER BY created_at"
@@ -144,7 +143,7 @@ def _other_submissions(
                 family_ids.add(related_id)
                 frontier.append(related_id)
     other_rows = [
-        row for row in rows if row["id"] not in family_ids and row["id"] not in excluded and row["status"] not in {"processing", "processing_failed", "draft", "duplicate_candidate"}
+        row for row in rows if row["id"] not in family_ids and row["status"] not in {"processing", "processing_failed", "draft", "duplicate_candidate"}
     ]
     other_ids = [row["id"] for row in other_rows]
     hashes: list[str] = []
@@ -180,6 +179,7 @@ def _save_submission(
     reviewer_hint: bool = False,
     detect_existing: bool = False,
     demo_mode: bool = False,
+    allow_duplicates: bool = False,
 ) -> dict[str, Any]:
     now = utc_now()
     stored_paths: list[Path] = []
@@ -255,10 +255,12 @@ def _save_submission(
                 }
                 for item in prepared
             ]
-            repeats = demo_replays(connection, submission_id, documents_for_rules) if demo_mode else set()
-            other_submissions, other_hashes = _other_submissions(connection, submission_id, excluded=repeats)
-            if repeats:
-                append_audit_event(connection, submission_id, "DEMO_FORM_REPLAY", {"previous_runs": len(repeats)})
+            if allow_duplicates:
+                # Keep all checks within this application, including identical files in different slots.
+                other_submissions, other_hashes = [], []
+                append_audit_event(connection, submission_id, "DEMO_CROSS_VENDOR_CHECKS_SKIPPED", {})
+            else:
+                other_submissions, other_hashes = _other_submissions(connection, submission_id)
             aop_version, aop_config = active_aop_config(connection)
             checks = evaluate_rule_matrix(
                 metadata,
@@ -267,6 +269,13 @@ def _save_submission(
                 aop_config,
                 other_hashes, allow_similar_names=demo_mode,
             )
+            if allow_duplicates:
+                for check in checks:
+                    if check["code"] in {"cross_vendor_pan", "cross_vendor_account", "near_duplicate_vendor_name"}:
+                        check.update(status="info", severity="info", message="Cross-application comparison skipped for demo")
+                    elif check["code"] == "duplicate_document_content":
+                        check["message"] = ("Repeated document within this application" if check["status"] == "fail"
+                                            else "No repeated documents within this application")
             missing_reviews = {c["code"]: c for c in checks
                                if c["status"] == "review" and c["code"].startswith("evidence_fields_missing_")}
             for item in prepared:
@@ -303,7 +312,9 @@ def _save_submission(
                                 "evidence":{"slot":"cbre_vendor_form","expected":old_pan,"extracted":new_pan}})
                         break
                     ancestor = prior["parent_submission_id"]
-            matches = find_candidates(connection,submission_id,metadata,documents_for_rules,excluded=repeats) if detect_existing and not parent_id else []
+            matches = []
+            if detect_existing and not parent_id and not allow_duplicates:
+                matches = find_candidates(connection, submission_id, metadata, documents_for_rules)
             status = "duplicate_candidate" if matches else route_decision(checks, reviewer_hint=reviewer_hint)
             if matches:
                 checks.append({"code":"existing_vendor_candidate","status":"review","severity":"warning",
@@ -394,6 +405,7 @@ async def create_submission(
     max_upload_bytes: int,
     submission_id: str | None = None,
     demo_mode: bool = False,
+    allow_duplicates: bool = False,
 ) -> dict[str, Any]:
     metadata = normalize_metadata(raw_metadata)
     events = RunEvents(database_path, submission_id) if submission_id else None
@@ -472,12 +484,14 @@ async def create_submission(
             api_key=api_key,
             model_name=model_name,
             database_path=database_path,
+            force_extract=allow_duplicates and not parent_id,
         )
         if item["slot"] == "gst_cert":
             gst_remaining = max(0, gst_remaining - int(stage2.get("retry_count", 0)))
         staged_files.append({**item, "stage2": stage2})
     with (events.stage("rule_matrix", "Running deterministic rule matrix and routing decision") if events else nullcontext({})) as event:
-        result = _save_submission(database_path, upload_dir, submission_id, parent_id, metadata, staged_files, detect_existing=True, demo_mode=demo_mode)
+        result = _save_submission(database_path, upload_dir, submission_id, parent_id, metadata, staged_files,
+                                  detect_existing=True, demo_mode=demo_mode, allow_duplicates=allow_duplicates)
         event["message"] = f"Rule matrix completed; decision: {result['status']}"
     return result
 

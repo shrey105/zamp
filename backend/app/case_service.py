@@ -34,25 +34,7 @@ def case_details(connection, sid):
             "latest_status": rows[current]["status"], "is_latest": sid == current}
 
 
-def demo_replays(connection, submission_id, documents):
-    """Exclude only repeat applications with the same browser owner and identical form."""
-    forms = {d["sha256"] for d in documents if d["slot"] == "cbre_vendor_form"}
-    if not forms:
-        return set()
-    _, roots, _ = case_index(connection)
-    root = roots.get(submission_id)
-    owned = {r["root_id"] for r in connection.execute(
-        "SELECT root_id FROM vendor_portal_cases WHERE owner_hash="
-        "(SELECT owner_hash FROM vendor_portal_cases WHERE root_id=?)", (root,))}
-    if not owned:
-        return set()
-    repeated = {roots[d["submission_id"]] for d in connection.execute(
-        "SELECT submission_id,sha256 FROM documents WHERE slot='cbre_vendor_form'")
-        if d["sha256"] in forms and roots.get(d["submission_id"]) in owned}
-    return {sid for sid, family in roots.items() if family in repeated and family != root}
-
-
-def find_candidates(connection, submission_id, metadata, documents, *, before_extraction=False, excluded=()):
+def find_candidates(connection, submission_id, metadata, documents, *, before_extraction=False):
     """Report candidate cases, never auto-merge. Bank numbers and names alone are not identity."""
     rows, roots, latest = case_index(connection)
     own_root = roots.get(submission_id, submission_id)
@@ -77,7 +59,7 @@ def find_candidates(connection, submission_id, metadata, documents, *, before_ex
     candidates = defaultdict(set)
     for sid, row in rows.items():
         root = roots[sid]
-        if sid in excluded or root == own_root or row["status"] in NON_CASE:
+        if root == own_root or row["status"] in NON_CASE:
             continue
         # Two drafts must not point at each other; the oldest draft is the resume target.
         if row["status"] == "draft" and (row["created_at"], sid) >= (own.get("created_at", ""), submission_id):
