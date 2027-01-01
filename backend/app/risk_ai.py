@@ -305,6 +305,67 @@ def validate_facts(raw, slot, vendor, chunks, years):
                                                            "" if accepted else "No supported readable facts found.")
 
 
+
+def table_amounts(slot, chunks, years):
+    """Read unambiguous three-year INR tables using explicit row labels and column order."""
+    aliases = {
+        "current_assets": r"(?:total )?current assets",
+        "current_liabilities": r"(?:total )?current liabilities",
+        "equity": r"(?:total )?(?:shareholders['’]? equity|equity)",
+        "interest_bearing_debt": r"(?:total )?(?:interest[- ]bearing debt|borrowings)",
+        "short_debt": r"(?:short[- ]term borrowings|current borrowings)",
+        "long_debt": r"(?:long[- ]term borrowings|non[- ]current borrowings)",
+        "revenue": r"(?:total revenue|revenue(?: from operations)?)",
+        "net_profit": r"(?:net profit(?: after tax)?|profit after tax|pat)",
+        "operating_cash_flow": r"(?:net cash (?:from|generated from) operating activities|(?:net )?cash flow from operating activities|operating cash flow)",
+    }
+    fields = list(FINANCIAL_FIELDS[slot])
+    if slot == "balance_sheet":
+        fields += ["short_debt", "long_debt"]
+    result, conflicts = {}, set()
+    amount = r"(?:\(\s*\d[\d,]*(?:\.\d+)?\s*\)|[-−+]?\d[\d,]*(?:\.\d+)?)"
+    for chunk in chunks:
+        context = chunk["text"]
+        if re.search(r"(?i)\b(?:USD|EUR|GBP)\b|[$€£]", context):
+            continue
+        unit = re.findall(r"(?i)\b(?:INR|Rs\.?)\s*(?:in\s+)?(lakhs?|lacs?|crores?|thousands?|rupees?)\b", context)
+        if not unit:
+            continue
+        scales = {100000 if u.lower().startswith(("lak","lac")) else 10000000 if u.lower().startswith("crore") else 1000 if u.lower().startswith("thousand") else 1 for u in unit}
+        if len(scales) != 1:
+            continue
+        scale = scales.pop()
+        headers = re.findall(r"(?i)\b(?:FY\s*)?(20\d{2})\s*[-–/]\s*(20\d{2}|\d{2})\b", context)
+        order = [int(b) if len(b)==4 else int(a[:2]+b) for a,b in headers]
+        if len(order) != len(years) or set(order) != set(years) or any(y != int(a)+1 for (a,b),y in zip(headers,order)):
+            continue
+        for field in fields:
+            pattern = r"(?im)^[ \t]*(" + aliases[field] + r")[ \t]*:?\s+(" + amount + r")\s+(" + amount + r")\s+(" + amount + r")[ \t]*(?=\n|$)"
+            for match in re.finditer(pattern, context):
+                source = evidence_for({"chunk_id":chunk["id"],"quote":match.group(0).strip()}, {chunk["id"]:chunk})
+                if not source:
+                    continue
+                for year, token in zip(order, match.groups()[1:]):
+                    val = float(token.replace("−","-").strip("() ").replace(",",""))
+                    if token.startswith("("):
+                        val = -abs(val)
+                    key = f"{field}:{year}"
+                    fact = {"value":val*scale,"evidence":{**source,"financial_year":year,"column_index":order.index(year),"unit_scale":scale}}
+                    if key in result and result[key]["value"] != fact["value"]:
+                        conflicts.add(key)
+                    result[key] = fact
+    for year in years:
+        key = f"interest_bearing_debt:{year}"
+        short, long = (result.get(f"{part}:{year}") for part in ("short_debt","long_debt"))
+        if slot == "balance_sheet" and short and long and not any(f"{part}:{year}" in conflicts for part in ("short_debt","long_debt")):
+            total = short["value"] + long["value"]
+            if key in result and result[key]["value"] != total:
+                conflicts.add(key)
+            elif key not in result:
+                result[key] = {"value":total,"evidence":{**short["evidence"],"derivation":"short-term plus long-term borrowings","components":[short,long]}}
+    return {k:v for k,v in result.items() if k.split(":")[0] in FINANCIAL_FIELDS[slot] and k not in conflicts}, bool(conflicts)
+
+
 async def extract_document(config, slot, vendor, filename, pdf, years):
     pages = await read_pages(config, pdf)
     chunks = make_chunks(slot, filename, pages)
@@ -339,6 +400,29 @@ async def extract_document(config, slot, vendor, filename, pdf, years):
               + "\nDocument passages (JSON):\n" + json.dumps(context, ensure_ascii=False))
     raw = await generate(config, prompt, EXTRACTION_SCHEMA)
     facts, status, message = validate_facts(raw, slot, vendor, selected, years)
+    if slot in FINANCIAL_FIELDS and status in {"read", "unreadable"}:
+        table, conflict = table_amounts(slot, selected, years)
+        if conflict or any(k in facts and facts[k]["value"] != v["value"] for k,v in table.items()):
+            status, message = "conflicting", "Financial table readings conflict; reviewer resolution required."
+        else:
+            facts.update(table)
+            if facts:
+                status, message = "read", ""
+    required = ({f"{field}:{year}" for field in FINANCIAL_FIELDS[slot] for year in years}
+                if slot in FINANCIAL_FIELDS else set(QUALITATIVE_FIELDS[slot]))
+    missing = required - facts.keys()
+    if missing and status in {"read", "unreadable"}:
+        retry_prompt = prompt + "\nRecheck these missing or rejected facts only: " + json.dumps(sorted(missing)) + ". Copy exact source text, including original whitespace-separated row values. For FY ranges use the ending year. Do not invent missing evidence; references require explicit customer feedback, not merely contact details."
+        try:
+            retry_raw = await generate(config, retry_prompt, EXTRACTION_SCHEMA)
+            retry_facts, retry_status, _ = validate_facts(retry_raw, slot, vendor, selected, years)
+            if retry_status == "conflicting" or any(k in facts and facts[k]["value"] != v["value"] for k,v in retry_facts.items()):
+                status, message = "conflicting", "Repeated extraction produced conflicting readings."
+            elif retry_status == "read":
+                facts.update({k:v for k,v in retry_facts.items() if k not in facts})
+                status, message = "read", ""
+        except (httpx.HTTPError, ValueError, TypeError, KeyError):
+            pass
     return facts, {"status": status, "message": message, "retrieval": mode,
                    "chunks": len(chunks), "retrieved_chunks": len(selected),
                    "ocr_pages": sum(p["source"] == "gemini_ocr" for p in pages)}
