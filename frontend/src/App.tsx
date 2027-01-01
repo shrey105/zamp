@@ -1,3 +1,4 @@
+import VendorGuide from "./VendorGuide";
 import RiskAssessment from "./RiskAssessment";
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
@@ -152,10 +153,11 @@ function VendorHistory() {
   const current=(rows??[]).filter(r=>r.is_latest!==false), shown=all?(rows??[]):current;
   const href=(row:Submission)=>`/vendor/${row.status==="draft"&&!row.parent_submission_id?"submit":"submissions"}/${encodeURIComponent(row.id)}`;
   return <>
-    <div className="vendor-welcome"><div><h1>My submissions</h1><p>Apply to become a vendor, track your verification and respond to document requests.</p></div><Link className="button button-primary" to="/vendor/submit"><Plus size={18}/>New application</Link></div>
+    <div className="vendor-welcome"><div><h1>My submissions</h1><p>Start a new application or check the progress of an existing one.</p></div><Link className="button button-primary" to="/vendor/submit"><Plus size={18}/>New application</Link></div>
     {error&&<ErrorNotice message={error} retry={()=>void load()}/>}
-    {rows&&<div className="vendor-summary">{[["pending_resubmit","Action required"],["processing","Processing"],["approved","Approved"],["needs_review","Under review"],["rejected","Not approved"]].map(([status,label])=>
-      <div key={status}><strong>{current.filter(r=>vendorState(r.workflow_status??r.status,r.processing_status).label===label).length}</strong><span>{label}</span></div>)}</div>}
+    <VendorGuide page="onboarding"/>
+    {rows&&rows.length>0&&<div className="vendor-summary">{[["pending_resubmit","Action required"],["processing","Processing"],["approved","Approved"],["needs_review","Under review"],["rejected","Not approved"]].map(([status,label])=>
+      <div key={status} data-status={status}><strong>{current.filter(r=>vendorState(r.workflow_status??r.status,r.processing_status).label===label).length}</strong><span>{label}</span></div>)}</div>}
     <section className="panel vendor-history"><div className="vendor-panel-title"><h2>Application history</h2><label className="field-check"><input type="checkbox" checked={all} onChange={e=>setAll(e.target.checked)}/>Show previous attempts</label></div>
     {!rows?<Loading/>:shown.length?shown.map(row=><Link key={row.id} className="vendor-history-row" to={href(row)}><span className="vendor-file-icon"><FileText size={22}/></span><div><b>{getName(row)==="Unnamed vendor"?"Vendor application":getName(row)}</b><small>{dateLabel(row.updated_at??row.created_at)} · {row.id.slice(0,8)}{row.is_latest===false?" · Previous run":""}</small></div><VendorBadge row={row}/><span className="vendor-row-action">{row.status==="draft"&&!row.parent_submission_id?"Continue":row.workflow_status==="pending_resubmit"?"Correct documents":"View"} <ArrowRight size={15}/></span></Link>):<Empty title="Start your first application" body="Have your company registration, tax documents, completed vendor form and banking documents ready." action={<Link to="/vendor/submit" className="button button-primary">Start application <ArrowRight size={16}/></Link>}/>}
     </section>

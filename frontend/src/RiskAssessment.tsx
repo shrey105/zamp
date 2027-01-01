@@ -1,6 +1,7 @@
+import VendorGuide from "./VendorGuide";
 import { useEffect, useState, type FormEvent } from "react";
 import { Link, Route, Routes, useNavigate, useParams } from "react-router-dom";
-import { ArrowLeft, ArrowRight, BadgeCheck, ChartNoAxesCombined, FileText, Scale, ShieldCheck, Truck, LoaderCircle, Plus, ShieldAlert } from "lucide-react";
+import { ArrowLeft, ArrowRight, FileText, LoaderCircle, Plus, ShieldAlert } from "lucide-react";
 import "./risk.css";
 
 const slots = [
@@ -68,28 +69,7 @@ function History() {
       <div><h1>Vendor risk assessment</h1><p>This assessment is separate from your onboarding application.</p></div>
       <Link to="new" className="button button-primary heading-action"><Plus size={16}/> New assessment</Link>
     </header>
-    <section className="panel risk-guide" aria-label="About the assessment">
-      <div className="risk-purpose">
-        <ShieldCheck size={28} aria-hidden="true"/>
-        <h2>Why assess risk?</h2>
-        <p>Before taking on a contract, check what could disrupt delivery or affect your ability to meet your commitments.</p>
-        <p>Gemini reviews your documents and links its findings to the source pages so you can see what needs attention.</p>
-      </div>
-      <div className="risk-scope">
-        <h2>What we look at</h2>
-        <ul>
-          {[
-            {Icon: ChartNoAxesCombined, title: "Financial health", text: "Revenue trends, debt, cash flow and credit rating."},
-            {Icon: Scale, title: "Legal and compliance", text: "Insurance coverage, policy expiry and declared legal disputes."},
-            {Icon: Truck, title: "Operational readiness", text: "Relevant experience, delivery performance and plans for disruptions."},
-            {Icon: BadgeCheck, title: "Reputation", text: "Client references and concerns disclosed in your declaration."},
-          ].map(({Icon, title, text}) => <li key={title}>
-            <span><Icon size={18} aria-hidden="true"/></span>
-            <div><h3>{title}</h3><p>{text}</p></div>
-          </li>)}
-        </ul>
-      </div>
-    </section>
+    <VendorGuide page="risk"/>
     <RiskError message={error}/>
     <Section title="Assessment history">
       {loading?<Busy text="Loading assessments…"/>:!cases.length?<div className="risk-empty">
