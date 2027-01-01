@@ -316,7 +316,7 @@ def table_amounts(slot, chunks, years):
         "short_debt": r"(?:short[- ]term borrowings|current borrowings)",
         "long_debt": r"(?:long[- ]term borrowings|non[- ]current borrowings)",
         "revenue": r"(?:total revenue|revenue(?: from operations)?)",
-        "net_profit": r"(?:net profit(?: after tax)?|profit after tax|pat)",
+        "net_profit": r"(?:net profit(?: after tax)?(?:\s*/\s*profit after tax)?|profit after tax|pat)",
         "operating_cash_flow": r"(?:net cash (?:from|generated from) operating activities|(?:net )?cash flow from operating activities|operating cash flow)",
     }
     fields = list(FINANCIAL_FIELDS[slot])
