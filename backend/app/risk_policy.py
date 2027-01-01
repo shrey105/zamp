@@ -36,7 +36,7 @@ QUALITATIVE_FIELDS = {
         "continuity": "Operational continuity: clear (explicit continuity plan and no material disruption), concern (explicit limited capability or resolved disruption), material (explicit ongoing major disruption or inability to deliver).",
         "performance": "Past delivery performance: clear (explicit satisfactory history), concern (explicit isolated delays/issues), material (explicit recurring failures or contract termination).",
         "adverse_disclosure": "Adverse media, fraud, misconduct or sanctions disclosure: none (explicit no known adverse information), concern (reported unresolved allegation), material (explicit serious confirmed adverse event or sanction). Distinguish allegations from proven findings.",
-        "references": "Reported customer references or complaints: positive (explicit satisfactory references), mixed (explicit mixed feedback/complaints), adverse (explicit serious or repeated negative references).",
+        "references": "Reported customer references or complaints: positive (explicit satisfactory references), mixed (explicit mixed feedback/complaints), adverse (explicit serious or repeated negative references), unverified (explicitly listed customer references without stated feedback; cite the actual reference listing, never infer positive feedback).",
     },
 }
 ENUMS = {
@@ -45,13 +45,13 @@ ENUMS = {
     "continuity": {"clear", "concern", "material"},
     "performance": {"clear", "concern", "material"},
     "adverse_disclosure": {"none", "concern", "material"},
-    "references": {"positive", "mixed", "adverse"},
+    "references": {"positive", "mixed", "adverse", "unverified"},
 }
 CATEGORY_GUIDANCE = {
     "financial": "Interpret liquidity, leverage, net margin, revenue CAGR, operating cash flow trend, equity and recent credit rating together. As illustrative anchors, current ratio around 1.5 or greater and debt/equity around 1 or less may be reassuring; ratios below 1 and above 2 respectively may be concerning. Persistent losses, negative operating cash flow, negative equity, declining revenue and weak ratings matter. Credit rating is a supporting signal, not the final score. Context and trend matter more than any single threshold.",
     "compliance_legal": "Judge the nature, materiality and current status of compliance concerns and disputes, and insurance expiry. A minor pending contractual issue is not the same as a material judgement or serious breach. Do not claim independent verification.",
     "operational": "Judge relevant experience, continuity capability, and delivery track record. Consider severity, recurrence and whether disruption has resolved. Do not penalize size or experience alone.",
-    "reputation": "Judge disclosed adverse information and reported customer references. Distinguish allegations from substantiated events. Self-disclosures are not external screening; a clean declaration is not proof that no adverse record exists.",
+    "reputation": "Judge disclosed adverse information and reported customer references. Listed but unverified references are limited evidence, not positive feedback; explicitly disclose this uncertainty and recommend independent reference checks. Distinguish allegations from substantiated events. Self-disclosures are not external screening; a clean declaration is not proof that no adverse record exists.",
 }
 
 
