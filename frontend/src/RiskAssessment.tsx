@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Link, Route, Routes, useNavigate, useParams } from "react-router-dom";
-import { ArrowLeft, ArrowRight, FileText, LoaderCircle, Plus, ShieldAlert } from "lucide-react";
+import { ArrowLeft, ArrowRight, BadgeCheck, ChartNoAxesCombined, FileText, Scale, ShieldCheck, Truck, LoaderCircle, Plus, ShieldAlert } from "lucide-react";
 import "./risk.css";
 
 const slots = [
@@ -64,14 +64,41 @@ function History() {
     return ()=>{active=false;clearTimeout(timer);};
   },[]);
   return <>
-    <header className="page-heading"><div><h1>Vendor risk assessment</h1><p>Assess your business independently of onboarding. Only assessments created in this browser appear here.</p></div><Link to="new" className="button button-primary"><Plus size={15}/> New assessment</Link></header>
-    <div className="risk-weight-grid">{Object.entries(categories).map(([key,name],i)=><div className="panel risk-weight" key={key}><span>{name}</span><strong>{[40,25,20,15][i]}%</strong><small>Policy weight</small></div>)}</div>
+    <header className="page-heading">
+      <div><h1>Vendor risk assessment</h1><p>This assessment is separate from your onboarding application.</p></div>
+      <Link to="new" className="button button-primary heading-action"><Plus size={16}/> New assessment</Link>
+    </header>
+    <section className="panel risk-guide" aria-label="About the assessment">
+      <div className="risk-purpose">
+        <ShieldCheck size={28} aria-hidden="true"/>
+        <h2>Why assess risk?</h2>
+        <p>Before taking on a contract, check what could disrupt delivery or affect your ability to meet your commitments.</p>
+        <p>Gemini reviews your documents and links its findings to the source pages so you can see what needs attention.</p>
+      </div>
+      <div className="risk-scope">
+        <h2>What we look at</h2>
+        <ul>
+          {[
+            {Icon: ChartNoAxesCombined, title: "Financial health", text: "Revenue trends, debt, cash flow and credit rating."},
+            {Icon: Scale, title: "Legal and compliance", text: "Insurance coverage, policy expiry and declared legal disputes."},
+            {Icon: Truck, title: "Operational readiness", text: "Relevant experience, delivery performance and plans for disruptions."},
+            {Icon: BadgeCheck, title: "Reputation", text: "Client references and concerns disclosed in your declaration."},
+          ].map(({Icon, title, text}) => <li key={title}>
+            <span><Icon size={18} aria-hidden="true"/></span>
+            <div><h3>{title}</h3><p>{text}</p></div>
+          </li>)}
+        </ul>
+      </div>
+    </section>
     <RiskError message={error}/>
     <Section title="Assessment history">
-      {loading?<Busy text="Loading assessments…"/>:!cases.length?<div className="risk-empty"><FileText size={26}/><h3>No assessments yet</h3><p>Upload the six document sets to create an evidence-backed risk report.</p><Link to="new" className="button button-primary">Start assessment <ArrowRight size={14}/></Link></div>:
+      {loading?<Busy text="Loading assessments…"/>:!cases.length?<div className="risk-empty">
+        <FileText size={26} aria-hidden="true"/><h3>No assessments yet</h3>
+        <p>Choose New assessment to upload your financial statements, credit report, insurance certificate and vendor declaration.</p>
+      </div>:
       <div className="table-wrap"><table><thead><tr><th>Vendor</th><th>Created</th><th>Risk level</th><th>Score</th><th>Risk decision</th><th></th></tr></thead><tbody>{cases.map(c=><tr key={c.id}><td><strong>{c.vendor_name}</strong></td><td>{new Date(c.created_at).toLocaleDateString()}</td><td><RiskBadge kind={c.report?.provisional?"warn":tone(c.report?.overall_score??null)}>{fmt(c.report?.classification??c.status)}</RiskBadge></td><td>{scoreText(c.report?.overall_score??null)}{c.report?.provisional&&" (provisional)"}</td><td>{c.report?<><RiskBadge kind={decisionTone(c.report.decision.recommendation)}>{fmt(c.report.decision.recommendation)}</RiskBadge><small className="risk-decision-source">{c.report.decision.source==="gemini"?"Gemini":"Escalated"}</small></>:fmt(c.status)}</td><td><Link className="quiet-link" to={c.id}>Open report <ArrowRight size={12}/></Link></td></tr>)}</tbody></table></div>}
     </Section>
-    <p className="risk-muted">AI-generated risk scores use illustrative guidelines, not an approved CBRE risk model.</p>
+    <p className="risk-muted">History is private to this browser. Scores follow illustrative guidelines for this demo.</p>
   </>;
 }
 
