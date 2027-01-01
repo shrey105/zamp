@@ -408,11 +408,21 @@ async def extract_document(config, slot, vendor, filename, pdf, years):
             facts.update(table)
             if facts:
                 status, message = "read", ""
+    if slot == "risk_declaration" and status in {"read", "unreadable"} and "references" not in facts:
+        for chunk in chunks:
+            match = re.search(r"(?im)^\s*(?:customer )?references\s*:\s*([^\n]+(?:\n[^\n]+)?)", chunk["text"])
+            if match and re.search(r"(?i)[\w.+-]+@[\w.-]+\.[a-z]{2,}", match.group(1)):
+                quote = match.group(0).strip()
+                source = evidence_for({"chunk_id": chunk["id"], "quote": quote}, {chunk["id"]: chunk})
+                if source:
+                    facts["references"] = {"value": "unverified", "evidence": source}
+                    status, message = "read", ""
+                    break
     required = ({f"{field}:{year}" for field in FINANCIAL_FIELDS[slot] for year in years}
                 if slot in FINANCIAL_FIELDS else set(QUALITATIVE_FIELDS[slot]))
     missing = required - facts.keys()
     if missing and status in {"read", "unreadable"}:
-        retry_prompt = prompt + "\nRecheck these missing or rejected facts only: " + json.dumps(sorted(missing)) + ". Copy exact source text, including original whitespace-separated row values. For FY ranges use the ending year. Do not invent missing evidence; references require explicit customer feedback, not merely contact details."
+        retry_prompt = prompt + "\nRecheck these missing or rejected facts only: " + json.dumps(sorted(missing)) + ". Copy exact source text, including original whitespace-separated row values. For FY ranges use the ending year. Do not invent missing evidence; references with explicit customer feedback use positive, mixed or adverse; explicitly listed references without feedback use unverified and cite the listing."
         try:
             retry_raw = await generate(config, retry_prompt, EXTRACTION_SCHEMA)
             retry_facts, retry_status, _ = validate_facts(retry_raw, slot, vendor, selected, years)
